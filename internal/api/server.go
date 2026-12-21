@@ -96,6 +96,8 @@ func (s *Server) Handler() http.Handler {
 
 	// Tunnels & Gateways
 	mux.HandleFunc("/api/tunnels", s.authMgr.Middleware(s.handleTunnels))
+	mux.HandleFunc("/api/tunnels/cloudflared/route", s.authMgr.Middleware(s.handleCloudflaredRoute))
+	mux.HandleFunc("/api/tunnels/cloudflared/restart", s.authMgr.Middleware(s.handleCloudflaredRestart))
 
 	// Processes
 	mux.HandleFunc("/api/processes", s.authMgr.Middleware(s.handleProcesses))
@@ -511,6 +513,100 @@ func (s *Server) handleTunnels(w http.ResponseWriter, r *http.Request) {
 	_, appByPort, _, _ := s.buildPortHints()
 	ov := tunnels.Inspect(s.cfg.CloudflaredCfg, s.cfg.FrpcCfg, s.cfg.FrpcLog, s.cfg.NginxSitesDir, appByPort)
 	writeJSON(w, http.StatusOK, ov)
+}
+
+func (s *Server) handleCloudflaredRoute(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPost:
+		var req struct {
+			Hostname string `json:"hostname"`
+			Port     int    `json:"port"`
+			Protocol string `json:"protocol"`
+			Host     string `json:"host"`
+			Restart  bool   `json:"restart"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "Dữ liệu không hợp lệ")
+			return
+		}
+		svcURL, err := tunnels.UpsertCloudflaredRoute(s.cfg.CloudflaredCfg, s.cfg.DataDir, req.Hostname, req.Protocol, req.Port, req.Host)
+		if err != nil {
+			s.auditLog.Record("cloudflared", "upsert_route", req.Hostname, "failed", err.Error())
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.auditLog.Record("cloudflared", "upsert_route", req.Hostname, "success", "→ "+svcURL)
+
+		var restarted, needsSudo bool
+		var restartMsg string
+		if req.Restart {
+			restarted, needsSudo, restartMsg = tunnels.RestartCloudflared()
+			status := "success"
+			if !restarted {
+				status = "failed"
+			}
+			s.auditLog.Record("cloudflared", "restart", "cloudflared.service", status, restartMsg)
+		}
+
+		_, appByPort, _, _ := s.buildPortHints()
+		ov := tunnels.Inspect(s.cfg.CloudflaredCfg, s.cfg.FrpcCfg, s.cfg.FrpcLog, s.cfg.NginxSitesDir, appByPort)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"service":        svcURL,
+			"restarted":      restarted,
+			"needsSudo":      needsSudo,
+			"restartMessage": restartMsg,
+			"overview":       ov,
+		})
+
+	case http.MethodDelete:
+		hostname := r.URL.Query().Get("hostname")
+		wantRestart := r.URL.Query().Get("restart") == "true"
+		if err := tunnels.DeleteCloudflaredRoute(s.cfg.CloudflaredCfg, s.cfg.DataDir, hostname); err != nil {
+			s.auditLog.Record("cloudflared", "delete_route", hostname, "failed", err.Error())
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.auditLog.Record("cloudflared", "delete_route", hostname, "success", "Đã xóa domain khỏi config.yml")
+
+		var restarted, needsSudo bool
+		var restartMsg string
+		if wantRestart {
+			restarted, needsSudo, restartMsg = tunnels.RestartCloudflared()
+		}
+
+		_, appByPort, _, _ := s.buildPortHints()
+		ov := tunnels.Inspect(s.cfg.CloudflaredCfg, s.cfg.FrpcCfg, s.cfg.FrpcLog, s.cfg.NginxSitesDir, appByPort)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"restarted":      restarted,
+			"needsSudo":      needsSudo,
+			"restartMessage": restartMsg,
+			"overview":       ov,
+		})
+
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+	}
+}
+
+func (s *Server) handleCloudflaredRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	restarted, needsSudo, msg := tunnels.RestartCloudflared()
+	status := "success"
+	if !restarted {
+		status = "failed"
+	}
+	s.auditLog.Record("cloudflared", "restart", "cloudflared.service", status, msg)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"restarted": restarted,
+		"needsSudo": needsSudo,
+		"message":   msg,
+		"command":   "sudo systemctl restart cloudflared",
+	})
 }
 
 func (s *Server) handleProcesses(w http.ResponseWriter, r *http.Request) {

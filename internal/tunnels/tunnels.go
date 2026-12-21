@@ -1,6 +1,8 @@
 package tunnels
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -355,4 +357,193 @@ func readTail(path string, maxLines int) string {
 		lines = lines[len(lines)-maxLines:]
 	}
 	return strings.Join(lines, "\n")
+}
+
+var validHostnameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
+
+type cfIngressEntry struct {
+	Hostname string `yaml:"hostname,omitempty"`
+	Service  string `yaml:"service"`
+}
+
+type cfConfigDoc struct {
+	Tunnel          string           `yaml:"tunnel"`
+	CredentialsFile string           `yaml:"credentials-file"`
+	Ingress         []cfIngressEntry `yaml:"ingress"`
+}
+
+func readCloudflaredDoc(cfgPath string) (*cfConfigDoc, error) {
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return nil, fmt.Errorf("không thể đọc %s: %w", cfgPath, err)
+	}
+	var doc cfConfigDoc
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("lỗi phân tích YAML %s: %w", cfgPath, err)
+	}
+	return &doc, nil
+}
+
+func writeCloudflaredDoc(cfgPath, backupDir string, doc *cfConfigDoc) error {
+	// Ensure catch-all rule is always last
+	var routes []cfIngressEntry
+	catchAll := cfIngressEntry{Service: "http_status:404"}
+	for _, ing := range doc.Ingress {
+		if strings.TrimSpace(ing.Hostname) == "" {
+			if strings.TrimSpace(ing.Service) != "" {
+				catchAll = ing
+			}
+			continue
+		}
+		routes = append(routes, ing)
+	}
+
+	var sb strings.Builder
+	sb.WriteString("tunnel: " + doc.Tunnel + "\n")
+	if doc.CredentialsFile != "" {
+		sb.WriteString("credentials-file: " + doc.CredentialsFile + "\n")
+	}
+	sb.WriteString("\ningress:\n")
+	for _, r := range routes {
+		sb.WriteString("  - hostname: " + r.Hostname + "\n")
+		sb.WriteString("    service: " + r.Service + "\n\n")
+	}
+	sb.WriteString("  - service: " + catchAll.Service + "\n")
+	content := []byte(sb.String())
+
+	// Validate via cloudflared CLI if available before overwriting live config
+	if cfBin, err := exec.LookPath("cloudflared"); err == nil {
+		tmp, err := os.CreateTemp("", "cloudflared-validate-*.yml")
+		if err == nil {
+			tmpPath := tmp.Name()
+			_, _ = tmp.Write(content)
+			_ = tmp.Close()
+			defer os.Remove(tmpPath)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, cfBin, "tunnel", "ingress", "validate", "--config", tmpPath)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return fmt.Errorf("cấu hình không hợp lệ (cloudflared validate): %s", strings.TrimSpace(string(out)))
+			}
+		}
+	}
+
+	// Backup previous config into data dir
+	if backupDir != "" {
+		if oldRaw, err := os.ReadFile(cfgPath); err == nil {
+			_ = os.WriteFile(filepath.Join(backupDir, "cloudflared-config.yml.bak"), oldRaw, 0600)
+		}
+	}
+
+	// Preserve existing file mode if possible
+	mode := os.FileMode(0644)
+	if st, err := os.Stat(cfgPath); err == nil {
+		mode = st.Mode().Perm()
+	}
+	return os.WriteFile(cfgPath, content, mode)
+}
+
+func UpsertCloudflaredRoute(cfgPath, backupDir, hostname, protocol string, port int, host string) (string, error) {
+	h := strings.ToLower(strings.TrimSpace(hostname))
+	h = strings.TrimPrefix(h, "https://")
+	h = strings.TrimPrefix(h, "http://")
+	h = strings.TrimSuffix(h, "/")
+	if idx := strings.IndexByte(h, '/'); idx >= 0 {
+		h = h[:idx]
+	}
+	if !validHostnameRe.MatchString(h) {
+		return "", errors.New("tên miền không hợp lệ (VD: app.tdat.site)")
+	}
+	if port < 1 || port > 65535 {
+		return "", errors.New("cổng (port) phải nằm trong khoảng 1–65535")
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(protocol))
+	switch proto {
+	case "", "http":
+		proto = "http"
+	case "https", "tcp", "ssh", "rdp":
+	default:
+		return "", errors.New("giao thức không hợp lệ (chỉ hỗ trợ http, https, tcp, ssh, rdp)")
+	}
+
+	targetHost := strings.TrimSpace(host)
+	if targetHost == "" {
+		targetHost = "localhost"
+	}
+	serviceURL := fmt.Sprintf("%s://%s:%d", proto, targetHost, port)
+
+	doc, err := readCloudflaredDoc(cfgPath)
+	if err != nil {
+		return "", err
+	}
+
+	updated := false
+	for i := range doc.Ingress {
+		if strings.EqualFold(strings.TrimSpace(doc.Ingress[i].Hostname), h) {
+			doc.Ingress[i].Hostname = h
+			doc.Ingress[i].Service = serviceURL
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		doc.Ingress = append(doc.Ingress, cfIngressEntry{
+			Hostname: h,
+			Service:  serviceURL,
+		})
+	}
+
+	if err := writeCloudflaredDoc(cfgPath, backupDir, doc); err != nil {
+		return "", err
+	}
+	return serviceURL, nil
+}
+
+func DeleteCloudflaredRoute(cfgPath, backupDir, hostname string) error {
+	h := strings.ToLower(strings.TrimSpace(hostname))
+	if h == "" {
+		return errors.New("thiếu tên miền cần xóa")
+	}
+	doc, err := readCloudflaredDoc(cfgPath)
+	if err != nil {
+		return err
+	}
+
+	var kept []cfIngressEntry
+	found := false
+	for _, ing := range doc.Ingress {
+		if strings.EqualFold(strings.TrimSpace(ing.Hostname), h) {
+			found = true
+			continue
+		}
+		kept = append(kept, ing)
+	}
+	if !found {
+		return fmt.Errorf("không tìm thấy tên miền '%s' trong config", h)
+	}
+	doc.Ingress = kept
+	return writeCloudflaredDoc(cfgPath, backupDir, doc)
+}
+
+func RestartCloudflared() (restarted bool, needsSudo bool, message string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	if os.Geteuid() == 0 {
+		cmd = exec.CommandContext(ctx, "systemctl", "restart", "cloudflared.service")
+	} else {
+		cmd = exec.CommandContext(ctx, "sudo", "-n", "systemctl", "restart", "cloudflared.service")
+	}
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return true, false, "Đã khởi động lại cloudflared.service thành công!"
+	}
+	outStr := strings.TrimSpace(string(out))
+	if os.Geteuid() != 0 {
+		return false, true, "Cần quyền root để restart cloudflared. Hãy chạy 'sudo systemctl restart cloudflared' trong Terminal (hoặc cài service root bằng install-service.sh)."
+	}
+	return false, false, fmt.Sprintf("Lỗi restart cloudflared: %v (%s)", err, outStr)
 }

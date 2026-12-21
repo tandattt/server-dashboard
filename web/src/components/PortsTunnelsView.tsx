@@ -10,6 +10,10 @@ import {
   XCircle,
   Send,
   Server,
+  Plus,
+  RotateCw,
+  Trash2,
+  Pencil,
 } from 'lucide-react';
 import { PortEntry, ConnectionSummary, ProbeResult, TunnelsOverview } from '../types';
 import { apiFetch } from '../api';
@@ -18,7 +22,7 @@ import { useFeedback } from './Feedback';
 export const PortsTunnelsView: React.FC<{ initialMode?: 'ports' | 'tunnels' }> = ({
   initialMode = 'ports',
 }) => {
-  const { toast } = useFeedback();
+  const { toast, confirmDialog } = useFeedback();
   const [mode, setMode] = useState<'ports' | 'tunnels'>(initialMode);
   const [ports, setPorts] = useState<PortEntry[]>([]);
   const [summary, setSummary] = useState<ConnectionSummary | null>(null);
@@ -26,6 +30,14 @@ export const PortsTunnelsView: React.FC<{ initialMode?: 'ports' | 'tunnels' }> =
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [scopeFilter, setScopeFilter] = useState<'all' | 'public' | 'local'>('all');
+
+  // Cloudflare add/edit route state
+  const [cfHostname, setCfHostname] = useState('');
+  const [cfProtocol, setCfProtocol] = useState<'http' | 'https' | 'tcp'>('http');
+  const [cfPort, setCfPort] = useState('');
+  const [cfAutoRestart, setCfAutoRestart] = useState(true);
+  const [cfSaving, setCfSaving] = useState(false);
+  const [cfRestarting, setCfRestarting] = useState(false);
 
   // Interactive Port / HTTP tester
   const [probeTarget, setProbeTarget] = useState('127.0.0.1:5004');
@@ -72,6 +84,96 @@ export const PortsTunnelsView: React.FC<{ initialMode?: 'ports' | 'tunnels' }> =
       toast.error('Kiểm tra kết nối thất bại', e.message);
     } finally {
       setProbing(false);
+    }
+  };
+
+  const saveCloudflaredRoute = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const portNum = parseInt(cfPort, 10);
+    if (!cfHostname.trim() || !portNum || portNum < 1 || portNum > 65535) {
+      toast.warning('Thiếu thông tin', 'Vui lòng nhập tên miền (VD: app.tdat.site) và cổng hợp lệ (1–65535).');
+      return;
+    }
+    setCfSaving(true);
+    try {
+      const res = await apiFetch<{
+        service: string;
+        restarted: boolean;
+        needsSudo: boolean;
+        restartMessage?: string;
+        overview: TunnelsOverview;
+      }>('/api/tunnels/cloudflared/route', {
+        method: 'POST',
+        body: JSON.stringify({
+          hostname: cfHostname.trim(),
+          protocol: cfProtocol,
+          port: portNum,
+          restart: cfAutoRestart,
+        }),
+      });
+      if (res.overview) setTunnelsData(res.overview);
+      setCfHostname('');
+      setCfPort('');
+      if (cfAutoRestart && !res.restarted && res.restartMessage) {
+        toast.warning(`Đã lưu ${cfHostname.trim()} → ${res.service}`, res.restartMessage);
+      } else {
+        toast.success(
+          `Đã lưu ${cfHostname.trim()} → ${res.service}`,
+          res.restarted ? 'Đã tự động khởi động lại cloudflared.service!' : 'Đã ghi vào /etc/cloudflared/config.yml'
+        );
+      }
+    } catch (err: any) {
+      toast.error('Không thể lưu cấu hình Cloudflare', err.message);
+    } finally {
+      setCfSaving(false);
+    }
+  };
+
+  const deleteCloudflaredRoute = async (hostname: string) => {
+    const ok = await confirmDialog({
+      title: 'Xóa Domain khỏi Cloudflare Tunnel',
+      target: hostname,
+      message: 'Tên miền này sẽ bị gỡ khỏi /etc/cloudflared/config.yml (có sao lưu bản .bak trong data/).',
+      confirmText: 'Xóa Domain',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    try {
+      const res = await apiFetch<{
+        restarted: boolean;
+        restartMessage?: string;
+        overview: TunnelsOverview;
+      }>(`/api/tunnels/cloudflared/route?hostname=${encodeURIComponent(hostname)}&restart=${cfAutoRestart}`, {
+        method: 'DELETE',
+      });
+      if (res.overview) setTunnelsData(res.overview);
+      if (cfAutoRestart && !res.restarted && res.restartMessage) {
+        toast.warning(`Đã xóa ${hostname}`, res.restartMessage);
+      } else {
+        toast.success(`Đã xóa ${hostname}`, res.restarted ? 'Đã khởi động lại cloudflared!' : '');
+      }
+    } catch (err: any) {
+      toast.error(`Không thể xóa ${hostname}`, err.message);
+    }
+  };
+
+  const restartCloudflared = async () => {
+    setCfRestarting(true);
+    try {
+      const res = await apiFetch<{ restarted: boolean; needsSudo: boolean; message: string }>(
+        '/api/tunnels/cloudflared/restart',
+        { method: 'POST' }
+      );
+      if (res.restarted) {
+        toast.success('Đã khởi động lại Cloudflared', res.message);
+        loadData();
+      } else {
+        toast.warning('Cần quyền Root để Restart Cloudflared', res.message);
+      }
+    } catch (err: any) {
+      toast.error('Restart Cloudflared thất bại', err.message);
+    } finally {
+      setCfRestarting(false);
     }
   };
 
@@ -303,8 +405,8 @@ export const PortsTunnelsView: React.FC<{ initialMode?: 'ports' | 'tunnels' }> =
         /* Cloudflare Tunnel, FRP & Nginx Gateway View */
         <div className="space-y-5">
           {/* Cloudflare Tunnel Table */}
-          <div className="bg-slate-900/75 border border-slate-800 rounded-2xl p-4 space-y-3">
-            <div className="flex items-center justify-between">
+          <div className="bg-slate-900/75 border border-slate-800 rounded-2xl p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-bold text-white flex items-center gap-2">
                   <Globe className="w-4 h-4 text-indigo-400" />
@@ -314,10 +416,68 @@ export const PortsTunnelsView: React.FC<{ initialMode?: 'ports' | 'tunnels' }> =
                   </span>
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Đọc trực tiếp từ <code>/etc/cloudflared/config.yml</code> kèm kiểm tra sức khỏe Backend nội bộ
+                  Quản lý trực tiếp <code>/etc/cloudflared/config.yml</code> (tự kiểm tra hợp lệ & sao lưu trước khi ghi)
                 </p>
               </div>
+
+              <button
+                type="button"
+                disabled={cfRestarting}
+                onClick={restartCloudflared}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <RotateCw className={`w-3.5 h-3.5 ${cfRestarting ? 'animate-spin' : ''}`} />
+                <span>{cfRestarting ? 'Đang khởi động lại...' : 'Restart Cloudflared'}</span>
+              </button>
             </div>
+
+            {/* Add / Update Domain & Port Form */}
+            <form
+              onSubmit={saveCloudflaredRoute}
+              className="bg-slate-950/85 border border-indigo-500/30 rounded-xl p-3 flex flex-wrap items-center gap-2"
+            >
+              <input
+                value={cfHostname}
+                onChange={(e) => setCfHostname(e.target.value)}
+                placeholder="Tên miền (VD: panel.tdat.site)"
+                className="flex-1 min-w-[200px] px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-white focus:outline-none focus:border-indigo-400"
+              />
+              <select
+                value={cfProtocol}
+                onChange={(e) => setCfProtocol(e.target.value as any)}
+                className="px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-cyan-300 focus:outline-none"
+              >
+                <option value="http">http://localhost:</option>
+                <option value="https">https://localhost:</option>
+                <option value="tcp">tcp://localhost:</option>
+              </select>
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                value={cfPort}
+                onChange={(e) => setCfPort(e.target.value)}
+                placeholder="Port (VD: 9090)"
+                className="w-32 px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-cyan-200 focus:outline-none focus:border-indigo-400"
+              />
+              <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer px-1">
+                <input
+                  type="checkbox"
+                  checked={cfAutoRestart}
+                  onChange={(e) => setCfAutoRestart(e.target.checked)}
+                  className="accent-indigo-500"
+                />
+                <span>Tự Restart</span>
+              </label>
+              <button
+                type="submit"
+                disabled={cfSaving}
+                className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{cfSaving ? 'Đang lưu...' : 'Thêm / Cập nhật'}</span>
+              </button>
+            </form>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {tunnelsData?.cloudflared?.map((rt) => (
@@ -348,21 +508,43 @@ export const PortsTunnelsView: React.FC<{ initialMode?: 'ports' | 'tunnels' }> =
                     </div>
                   </div>
 
-                  <div className="text-right shrink-0 font-mono text-xs">
-                    {rt.healthy ? (
-                      <div>
-                        <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 font-semibold">
-                          ONLINE {rt.latencyMs}ms
+                  <div className="flex items-center gap-2 shrink-0">
+                    <div className="text-right font-mono text-xs">
+                      {rt.healthy ? (
+                        <div>
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 font-semibold">
+                            ONLINE {rt.latencyMs}ms
+                          </span>
+                          {rt.httpStatus ? (
+                            <div className="text-[11px] text-slate-400 mt-1">HTTP {rt.httpStatus}</div>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-400">
+                          OFFLINE
                         </span>
-                        {rt.httpStatus ? (
-                          <div className="text-[11px] text-slate-400 mt-1">HTTP {rt.httpStatus}</div>
-                        ) : null}
-                      </div>
-                    ) : (
-                      <span className="px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-400">
-                        OFFLINE
-                      </span>
-                    )}
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCfHostname(rt.hostname);
+                        setCfProtocol((rt.protocol as any) || 'http');
+                        setCfPort(rt.localPort ? String(rt.localPort) : '');
+                      }}
+                      className="p-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                      title="Sửa port của domain này"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => deleteCloudflaredRoute(rt.hostname)}
+                      className="p-1.5 rounded-lg bg-slate-800/80 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
+                      title="Xóa domain khỏi config.yml"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
               ))}

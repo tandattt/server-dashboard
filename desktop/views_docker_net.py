@@ -403,7 +403,52 @@ class PortsTunnelsTab(Gtk.Box):
 
         else:
             tname = self.tunnels_data.get("tunnelName") or "proxypal"
-            self.body.pack_start(make_label(f"Cloudflare Tunnel Ingress — Tunnel: {tname} (/etc/cloudflared/config.yml)", cls="title-md"), False, False, 0)
+            cf_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            cf_hdr.pack_start(
+                make_label(f"Cloudflare Tunnel ({tname}) — /etc/cloudflared/config.yml", cls="title-md", ellipsize=True),
+                True,
+                True,
+                0,
+            )
+            cf_hdr.pack_end(
+                make_btn("↻ Restart Cloudflared", cls="btn-amber", on_click=lambda *_: self._restart_cloudflared()),
+                False,
+                False,
+                0,
+            )
+            self.body.pack_start(cf_hdr, False, False, 0)
+
+            # Always-visible Add / Update Cloudflare Domain & Port form
+            cf_form = add_cls(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6), "card")
+            fr1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.cf_host_entry = Gtk.Entry()
+            self.cf_host_entry.set_placeholder_text("Tên miền (VD: panel.tdat.site)")
+            self.cf_proto_combo = Gtk.ComboBoxText()
+            for pid, plbl in [("http", "http://localhost:"), ("https", "https://localhost:"), ("tcp", "tcp://localhost:")]:
+                self.cf_proto_combo.append(pid, plbl)
+            self.cf_proto_combo.set_active_id("http")
+            self.cf_port_entry = Gtk.Entry()
+            self.cf_port_entry.set_placeholder_text("Port (VD: 9090)")
+            self.cf_port_entry.set_width_chars(12)
+            self.cf_port_entry.connect("activate", lambda *_: self._save_cf_route())
+
+            fr1.pack_start(self.cf_host_entry, True, True, 0)
+            fr1.pack_start(self.cf_proto_combo, False, False, 0)
+            fr1.pack_start(self.cf_port_entry, False, False, 0)
+            cf_form.pack_start(fr1, False, False, 0)
+
+            fr2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.cf_chk_restart = Gtk.CheckButton(label="Tự động Restart cloudflared sau khi lưu")
+            self.cf_chk_restart.set_active(True)
+            fr2.pack_start(self.cf_chk_restart, True, True, 0)
+            fr2.pack_end(
+                make_btn("+ Thêm / Cập nhật Domain", cls="btn-cyan-solid", on_click=lambda *_: self._save_cf_route()),
+                False,
+                False,
+                0,
+            )
+            cf_form.pack_start(fr2, False, False, 0)
+            self.body.pack_start(cf_form, False, False, 0)
 
             grid = Gtk.Grid(column_spacing=8, row_spacing=8, column_homogeneous=True)
             routes = [
@@ -411,20 +456,35 @@ class PortsTunnelsTab(Gtk.Box):
                 if not q or q in f"{r.get('hostname')} {r.get('service')} {r.get('appName')}".lower()
             ]
             for idx, rt in enumerate(routes):
-                c = add_cls(Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8), "card-subtle")
+                c = add_cls(Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6), "card-subtle")
                 lbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
                 hbtn = make_btn(f"🌐 {rt['hostname']}", cls="pill-domain", on_click=lambda _b, h=rt["hostname"]: webbrowser.open(f"https://{h}"))
                 hbtn.set_halign(Gtk.Align.START)
                 app_tag = f" ({rt['appName']})" if rt.get("appName") else ""
                 lbox.pack_start(hbtn, False, False, 0)
-                lbox.pack_start(make_label(f"→ {rt['service']}{app_tag}", cls="mono muted"), False, False, 0)
+                lbox.pack_start(make_label(f"→ {rt['service']}{app_tag}", cls="mono muted", ellipsize=True), False, False, 0)
                 c.pack_start(lbox, True, True, 0)
 
+                rbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                rbox.set_valign(Gtk.Align.CENTER)
                 if rt.get("healthy"):
-                    htxt = f"ONLINE {rt.get('latencyMs', 0)}ms" + (f" • HTTP {rt['httpStatus']}" if rt.get("httpStatus") else "")
-                    c.pack_end(make_label(htxt, cls="pill-online mono"), False, False, 0)
+                    htxt = f"ONLINE {rt.get('latencyMs', 0)}ms"
+                    rbox.pack_start(make_label(htxt, cls="pill-online mono"), False, False, 0)
                 else:
-                    c.pack_end(make_label("OFFLINE", cls="pill-offline mono"), False, False, 0)
+                    rbox.pack_start(make_label("OFFLINE", cls="pill-offline mono"), False, False, 0)
+                rbox.pack_start(
+                    make_btn("✎", cls="btn", tooltip="Sửa port của domain này", on_click=lambda _b, r=rt: self._fill_cf_form(r)),
+                    False,
+                    False,
+                    0,
+                )
+                rbox.pack_start(
+                    make_btn("🗑", cls="btn-rose", tooltip="Xóa domain khỏi config.yml", on_click=lambda _b, h=rt["hostname"]: self._delete_cf_route(h)),
+                    False,
+                    False,
+                    0,
+                )
+                c.pack_end(rbox, False, False, 0)
                 grid.attach(c, idx % 2, idx // 2, 1, 1)
             self.body.pack_start(grid, False, False, 0)
 
@@ -460,3 +520,87 @@ class PortsTunnelsTab(Gtk.Box):
                 self.body.pack_start(ncard, False, False, 0)
 
         self.body.show_all()
+
+    def _fill_cf_form(self, rt: dict):
+        self.cf_host_entry.set_text(rt.get("hostname", ""))
+        self.cf_proto_combo.set_active_id(rt.get("protocol", "http") or "http")
+        self.cf_port_entry.set_text(str(rt.get("localPort", "") or ""))
+        self.cf_port_entry.grab_focus()
+
+    def _save_cf_route(self):
+        host = self.cf_host_entry.get_text().strip()
+        port_str = self.cf_port_entry.get_text().strip()
+        try:
+            port_num = int(port_str)
+        except ValueError:
+            port_num = 0
+        if not host or port_num < 1 or port_num > 65535:
+            self.fb.toast("Thiếu thông tin", "Vui lòng nhập Tên miền và Port hợp lệ (1–65535).", "warning")
+            return
+        proto = self.cf_proto_combo.get_active_id() or "http"
+        want_restart = self.cf_chk_restart.get_active()
+
+        def on_ok(res):
+            if res.get("overview"):
+                self.tunnels_data = res["overview"]
+                self.render()
+            if want_restart and not res.get("restarted") and res.get("restartMessage"):
+                self.fb.toast(f"Đã lưu {host} → {res.get('service')}", res["restartMessage"], "warning")
+            else:
+                self.fb.toast(
+                    f"Đã lưu {host} → {res.get('service')}",
+                    "Đã khởi động lại cloudflared.service!" if res.get("restarted") else "Đã cập nhật /etc/cloudflared/config.yml",
+                    "success",
+                )
+
+        self.api.call_async(
+            "POST",
+            "/api/tunnels/cloudflared/route",
+            body={"hostname": host, "protocol": proto, "port": port_num, "restart": want_restart},
+            on_success=on_ok,
+            on_error=lambda err: self.fb.toast("Lưu cấu hình Cloudflare thất bại", err, "error"),
+        )
+
+    def _delete_cf_route(self, hostname: str):
+        want_restart = self.cf_chk_restart.get_active()
+
+        def do_del():
+            q = urllib.parse.urlencode({"hostname": hostname, "restart": "true" if want_restart else "false"})
+            self.api.call_async(
+                "DELETE",
+                f"/api/tunnels/cloudflared/route?{q}",
+                on_success=lambda res: (
+                    setattr(self, "tunnels_data", res.get("overview") or self.tunnels_data),
+                    self.render(),
+                    self.fb.toast(
+                        f"Đã xóa {hostname}",
+                        res.get("restartMessage") or "Đã cập nhật /etc/cloudflared/config.yml",
+                        "success" if (not want_restart or res.get("restarted")) else "warning",
+                    ),
+                ),
+                on_error=lambda err: self.fb.toast(f"Không thể xóa {hostname}", err, "error"),
+            )
+
+        self.fb.confirm(
+            "Xóa Domain khỏi Cloudflare Tunnel",
+            "Tên miền này sẽ bị gỡ khỏi /etc/cloudflared/config.yml (có sao lưu bản .bak).",
+            target=hostname,
+            confirm_text="Xóa Domain",
+            danger=True,
+            on_confirm=do_del,
+        )
+
+    def _restart_cloudflared(self):
+        self.api.call_async(
+            "POST",
+            "/api/tunnels/cloudflared/restart",
+            on_success=lambda res: (
+                self.fb.toast(
+                    "Khởi động lại Cloudflared" if res.get("restarted") else "Cần quyền Root để Restart",
+                    res.get("message", ""),
+                    "success" if res.get("restarted") else "warning",
+                ),
+                self.reload() if res.get("restarted") else None,
+            ),
+            on_error=lambda err: self.fb.toast("Restart Cloudflared thất bại", err, "error"),
+        )
