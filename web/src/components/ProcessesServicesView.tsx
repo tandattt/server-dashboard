@@ -1,0 +1,406 @@
+import React, { useState, useEffect } from 'react';
+import {
+  Activity,
+  Cog,
+  Search,
+  RefreshCw,
+  Skull,
+  StopCircle,
+  Play,
+  RotateCw,
+  ScrollText,
+  Star,
+  X,
+} from 'lucide-react';
+import { ProcessInfo, ServiceUnit } from '../types';
+import { apiFetch, formatBytes, formatUptime } from '../api';
+import { useFeedback } from './Feedback';
+
+export const ProcessesServicesView: React.FC = () => {
+  const { toast, confirmDialog } = useFeedback();
+  const [subTab, setSubTab] = useState<'processes' | 'services'>('processes');
+
+  // Processes state
+  const [processes, setProcesses] = useState<ProcessInfo[]>([]);
+  const [procSearch, setProcSearch] = useState('');
+  const [procSort, setProcSort] = useState<'cpu' | 'mem' | 'pid' | 'uptime'>('cpu');
+  const [autoRefresh, setAutoRefresh] = useState(true);
+
+  // Services state
+  const [services, setServices] = useState<ServiceUnit[]>([]);
+  const [svcSearch, setSvcSearch] = useState('');
+  const [onlyFeatured, setOnlyFeatured] = useState(false);
+  const [isRoot, setIsRoot] = useState(false);
+
+  const [loading, setLoading] = useState(false);
+  const [logTitle, setLogTitle] = useState('');
+  const [logContent, setLogContent] = useState('');
+  const [logOpen, setLogOpen] = useState(false);
+
+  const loadProcesses = async () => {
+    setLoading(true);
+    try {
+      const res = await apiFetch<{ processes: ProcessInfo[] }>(
+        `/api/processes?search=${encodeURIComponent(procSearch)}&sort=${procSort}&limit=150`
+      );
+      setProcesses(res.processes || []);
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const loadServices = async () => {
+    setLoading(true);
+    try {
+      const res = await apiFetch<{ services: ServiceUnit[]; isRoot: boolean }>(
+        `/api/services?search=${encodeURIComponent(svcSearch)}&featured=${onlyFeatured}`
+      );
+      setServices(res.services || []);
+      setIsRoot(res.isRoot);
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (subTab === 'processes') {
+      loadProcesses();
+      if (!autoRefresh) return;
+      const t = setInterval(loadProcesses, 3000);
+      return () => clearInterval(t);
+    } else {
+      loadServices();
+    }
+  }, [subTab, procSearch, procSort, autoRefresh, svcSearch, onlyFeatured]);
+
+  const sendSignal = async (p: ProcessInfo, signal: string) => {
+    const isKill = signal === 'SIGKILL';
+    const ok = await confirmDialog({
+      title: isKill ? 'Buộc dừng tiến trình ngay lập tức' : 'Dừng tiến trình an toàn',
+      target: `${p.name} (PID ${p.pid})`,
+      message: isKill
+        ? 'Tín hiệu SIGKILL sẽ buộc tiến trình kết thúc tức thì mà không kịp giải phóng hay lưu dữ liệu tạm.'
+        : `Hệ thống sẽ gửi tín hiệu ${signal} tới tiến trình "${p.name}".`,
+      confirmText: `Gửi ${signal}`,
+      variant: isKill ? 'danger' : 'warning',
+    });
+    if (!ok) return;
+    try {
+      await apiFetch('/api/processes/signal', {
+        method: 'POST',
+        body: JSON.stringify({ pid: p.pid, signal }),
+      });
+      toast.success(`Đã gửi ${signal}`, `${p.name} (PID ${p.pid})`);
+      loadProcesses();
+    } catch (e: any) {
+      toast.error(`Không thể gửi ${signal} tới PID ${p.pid}`, e.message);
+    }
+  };
+
+  const controlService = async (unit: string, action: string) => {
+    const ok = await confirmDialog({
+      title: 'Điều khiển Dịch vụ Systemd',
+      target: unit,
+      message: `Hệ thống sẽ thực thi lệnh "systemctl ${action} ${unit}".`,
+      confirmText: `${action.toUpperCase()} Service`,
+      variant: action === 'stop' ? 'danger' : 'warning',
+    });
+    if (!ok) return;
+    try {
+      await apiFetch('/api/services/action', {
+        method: 'POST',
+        body: JSON.stringify({ unit, action }),
+      });
+      toast.success(`Đã ${action} dịch vụ thành công`, unit);
+      loadServices();
+    } catch (e: any) {
+      toast.error(`Không thể ${action} ${unit}`, e.message);
+    }
+  };
+
+  const openServiceLogs = async (unit: string) => {
+    try {
+      const res = await apiFetch<{ logs: string }>(`/api/services/logs?unit=${encodeURIComponent(unit)}&lines=200`);
+      setLogTitle(`journalctl -u ${unit}`);
+      setLogContent(res.logs || '(Không có nhật ký hoặc cần quyền adm/root)');
+      setLogOpen(true);
+    } catch (e: any) {
+      toast.error(`Không thể đọc nhật ký của ${unit}`, e.message);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Mode Switcher */}
+      <div className="bg-slate-900/75 border border-slate-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex rounded-xl bg-slate-950 border border-slate-800 p-1 text-xs">
+          <button
+            onClick={() => setSubTab('processes')}
+            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold cursor-pointer transition ${
+              subTab === 'processes' ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>Quản lý Tiến trình (Live Processes)</span>
+          </button>
+          <button
+            onClick={() => setSubTab('services')}
+            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold cursor-pointer transition ${
+              subTab === 'services' ? 'bg-amber-500/20 text-amber-300' : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Cog className="w-3.5 h-3.5" />
+            <span>Dịch vụ Hệ thống (Systemd Services)</span>
+          </button>
+        </div>
+
+        <button
+          onClick={() => (subTab === 'processes' ? loadProcesses() : loadServices())}
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 cursor-pointer"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <span>Làm mới</span>
+        </button>
+      </div>
+
+      {subTab === 'processes' ? (
+        <div className="bg-slate-900/75 border border-slate-800 rounded-2xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                value={procSearch}
+                onChange={(e) => setProcSearch(e.target.value)}
+                placeholder="Lọc theo tên, lệnh, user hoặc PID..."
+                className="pl-9 pr-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-100 focus:outline-none focus:border-cyan-500 w-72"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 text-xs">
+              <div className="flex rounded-xl bg-slate-950 border border-slate-800 p-0.5">
+                {[
+                  { id: 'cpu', label: 'Sắp xếp: CPU%' },
+                  { id: 'mem', label: 'RAM' },
+                  { id: 'pid', label: 'PID' },
+                  { id: 'uptime', label: 'Uptime' },
+                ].map((s) => (
+                  <button
+                    key={s.id}
+                    onClick={() => setProcSort(s.id as any)}
+                    className={`px-2.5 py-1 rounded-lg cursor-pointer ${
+                      procSort === s.id ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-400'
+                    }`}
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+
+              <label className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoRefresh}
+                  onChange={(e) => setAutoRefresh(e.target.checked)}
+                  className="accent-cyan-500"
+                />
+                <span>Auto 3s</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead>
+                <tr className="text-slate-400 border-b border-slate-800">
+                  <th className="py-2.5">PID</th>
+                  <th className="py-2.5">User</th>
+                  <th className="py-2.5">Tên tiến trình</th>
+                  <th className="py-2.5 text-right">CPU %</th>
+                  <th className="py-2.5 text-right">RAM (RSS)</th>
+                  <th className="py-2.5 text-right">Threads</th>
+                  <th className="py-2.5 text-right">Uptime</th>
+                  <th className="py-2.5 pl-4">Lệnh khởi chạy</th>
+                  <th className="py-2.5 text-right">Điều khiển</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {processes.map((p) => (
+                  <tr key={p.pid} className="hover:bg-slate-800/30">
+                    <td className="py-2 font-mono text-slate-400">{p.pid}</td>
+                    <td className="py-2 text-slate-300">{p.user}</td>
+                    <td className="py-2 font-semibold text-white">{p.name}</td>
+                    <td className="py-2 font-mono text-right font-bold text-cyan-400">
+                      {p.cpuPercent.toFixed(1)}%
+                    </td>
+                    <td className="py-2 font-mono text-right text-emerald-400">
+                      {formatBytes(p.rssBytes)}{' '}
+                      <span className="text-slate-500">({p.memPercent.toFixed(1)}%)</span>
+                    </td>
+                    <td className="py-2 font-mono text-right text-slate-400">{p.threads}</td>
+                    <td className="py-2 font-mono text-right text-slate-400">
+                      {formatUptime(p.uptimeSec)}
+                    </td>
+                    <td
+                      className="py-2 pl-4 font-mono text-slate-400 max-w-xs truncate"
+                      title={p.command}
+                    >
+                      {p.command}
+                    </td>
+                    <td className="py-2 text-right">
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          onClick={() => sendSignal(p, 'SIGTERM')}
+                          className="px-2 py-1 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 cursor-pointer"
+                          title="Dừng êm (SIGTERM)"
+                        >
+                          TERM
+                        </button>
+                        <button
+                          onClick={() => sendSignal(p, 'SIGKILL')}
+                          className="px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 cursor-pointer"
+                          title="Buộc dừng ngay (SIGKILL)"
+                        >
+                          <Skull className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : (
+        <div className="bg-slate-900/75 border border-slate-800 rounded-2xl p-4 space-y-3">
+          {!isRoot && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
+              Xem trạng thái & đọc Journalctl Logs hoạt động bình thường. Để bấm <b>Start / Stop / Restart</b> dịch vụ Systemd, hãy chạy Dashboard qua <code>server-dashboard.service</code> (quyền root).
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                value={svcSearch}
+                onChange={(e) => setSvcSearch(e.target.value)}
+                placeholder="Tìm cloudflared, nginx, docker, ssh, tailscaled..."
+                className="pl-9 pr-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-100 focus:outline-none focus:border-cyan-500 w-72"
+              />
+            </div>
+
+            <label className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={onlyFeatured}
+                onChange={(e) => setOnlyFeatured(e.target.checked)}
+                className="accent-amber-500"
+              />
+              <span>Chỉ hiện dịch vụ cốt lõi của Server</span>
+            </label>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead>
+                <tr className="text-slate-400 border-b border-slate-800">
+                  <th className="py-2.5">Systemd Unit</th>
+                  <th className="py-2.5">Trạng thái</th>
+                  <th className="py-2.5">Mô tả</th>
+                  <th className="py-2.5 text-right">Thao tác</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {services.map((s) => {
+                  const active = s.active === 'active';
+                  return (
+                    <tr key={s.unit} className="hover:bg-slate-800/30">
+                      <td className="py-2.5 font-mono font-semibold text-slate-100 flex items-center gap-1.5">
+                        {s.featured && <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400 shrink-0" />}
+                        <span>{s.unit}</span>
+                      </td>
+                      <td className="py-2.5">
+                        <span
+                          className={`text-[11px] px-2 py-0.5 rounded-full font-mono ${
+                            active
+                              ? 'bg-emerald-500/15 text-emerald-400'
+                              : s.active === 'failed'
+                              ? 'bg-rose-500/15 text-rose-400'
+                              : 'bg-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {s.active} ({s.sub})
+                        </span>
+                      </td>
+                      <td className="py-2.5 text-slate-400 max-w-md truncate">{s.description}</td>
+                      <td className="py-2.5 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          {!active ? (
+                            <button
+                              onClick={() => controlService(s.unit, 'start')}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 cursor-pointer"
+                            >
+                              <Play className="w-3 h-3" />
+                              <span>Start</span>
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                onClick={() => controlService(s.unit, 'restart')}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 cursor-pointer"
+                              >
+                                <RotateCw className="w-3 h-3" />
+                                <span>Restart</span>
+                              </button>
+                              <button
+                                onClick={() => controlService(s.unit, 'stop')}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 cursor-pointer"
+                              >
+                                <StopCircle className="w-3 h-3" />
+                                <span>Stop</span>
+                              </button>
+                            </>
+                          )}
+                          <button
+                            onClick={() => openServiceLogs(s.unit)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                          >
+                            <ScrollText className="w-3 h-3 text-cyan-400" />
+                            <span>Logs</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {logOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-4xl max-h-[85vh] flex flex-col shadow-2xl">
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-800">
+              <h3 className="text-sm font-bold text-white font-mono">{logTitle}</h3>
+              <button
+                onClick={() => setLogOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <pre className="p-5 text-xs font-mono text-slate-200 overflow-auto flex-1 whitespace-pre-wrap bg-slate-950/90">
+              {logContent}
+            </pre>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Đảm bảo Go Backend ở cổng 9090 luôn đang chạy trước khi mở giao diện Desktop
+if ! /usr/bin/ss -tln | grep -q ':9090 '; then
+  /home/tdat/src/server-dashboard/keepalive.sh || true
+  sleep 0.5
+fi
+
+exec /usr/bin/python3 /home/tdat/src/server-dashboard/desktop/main.py "$@"

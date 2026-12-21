@@ -1,0 +1,9 @@
+server-dashboard
+server-dashboard.new
+data/
+.env
+*.log
+desktop/__pycache__/
+*.pyc
+web/node_modules/
+web/dist/

@@ -1,0 +1,392 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  LayoutDashboard,
+  Layers,
+  Box,
+  Radio,
+  Globe,
+  Activity,
+  FolderOpen,
+  Terminal,
+  Shield,
+  LogOut,
+  Server,
+  Wifi,
+  WifiOff,
+  Lock,
+} from 'lucide-react';
+import {
+  Snapshot,
+  HistoryPoint,
+  DockerAccessStatus,
+  ConnectionSummary,
+  AppProject,
+  AgentStatus,
+  ProcessInfo,
+} from './types';
+import { apiFetch, getToken, setToken, clearToken, wsUrl, formatRate } from './api';
+import { OverviewView } from './components/OverviewView';
+import { AppsView } from './components/AppsView';
+import { DockerView } from './components/DockerView';
+import { PortsTunnelsView } from './components/PortsTunnelsView';
+import { ProcessesServicesView } from './components/ProcessesServicesView';
+import { StorageView } from './components/StorageView';
+import { TerminalView } from './components/TerminalView';
+import { SettingsAuditView } from './components/SettingsAuditView';
+
+type TabKey =
+  | 'overview'
+  | 'apps'
+  | 'docker'
+  | 'ports'
+  | 'tunnels'
+  | 'processes'
+  | 'storage'
+  | 'terminal'
+  | 'settings';
+
+export function App() {
+  const [authed, setAuthed] = useState<boolean>(!!getToken());
+  const [username, setUsername] = useState('admin');
+  const [loginUser, setLoginUser] = useState('admin');
+  const [loginPass, setLoginPass] = useState('');
+  const [loginErr, setLoginErr] = useState('');
+
+  const [activeTab, setActiveTab] = useState<TabKey>('overview');
+  const [wsLive, setWsLive] = useState(false);
+
+  // Live overview state
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [history, setHistory] = useState<HistoryPoint[]>([]);
+  const [dockerStatus, setDockerStatus] = useState<DockerAccessStatus | null>(null);
+  const [portSummary, setPortSummary] = useState<ConnectionSummary | null>(null);
+  const [apps, setApps] = useState<AppProject[]>([]);
+  const [tunnelsTotal, setTunnelsTotal] = useState(0);
+  const [tunnelsHealthy, setTunnelsHealthy] = useState(0);
+  const [agents, setAgents] = useState<AgentStatus[]>([]);
+  const [topProcesses, setTopProcesses] = useState<ProcessInfo[]>([]);
+
+  // Cross-tab context (jump directly to Terminal or File Browser at a specific project directory)
+  const [terminalCwd, setTerminalCwd] = useState('/home/tdat/src');
+  const [storagePath, setStoragePath] = useState('/home/tdat/src');
+
+  useEffect(() => {
+    const onUnauth = () => setAuthed(false);
+    window.addEventListener('nexus-unauthorized', onUnauth);
+    return () => window.removeEventListener('nexus-unauthorized', onUnauth);
+  }, []);
+
+  const loadOverview = useCallback(async () => {
+    if (!getToken()) return;
+    try {
+      const res = await apiFetch('/api/system/overview');
+      setSnapshot(res.snapshot);
+      if (res.history?.length) setHistory(res.history);
+      setDockerStatus(res.dockerStatus);
+      setPortSummary(res.portSummary);
+      setApps(res.apps || []);
+      setTunnelsTotal(res.tunnelsTotal || 0);
+      setTunnelsHealthy(res.tunnelsHealthy || 0);
+      setAgents(res.agents || []);
+      setTopProcesses(res.topProcesses || []);
+    } catch (e) {
+      console.error(e);
+    }
+  }, []);
+
+  // Connect live metrics WebSocket
+  useEffect(() => {
+    if (!authed) return;
+    loadOverview();
+    apiFetch<{ username: string }>('/api/auth/me')
+      .then((r) => setUsername(r.username))
+      .catch(() => {});
+
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | undefined;
+    let disposed = false;
+
+    const connect = () => {
+      if (disposed || !getToken()) return;
+      ws = new WebSocket(wsUrl('/api/ws/metrics'));
+      ws.onopen = () => setWsLive(true);
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'init') {
+            setSnapshot(msg.snapshot);
+            setHistory(msg.history || []);
+          } else if (msg.type === 'tick' && msg.snapshot) {
+            const s: Snapshot = msg.snapshot;
+            setSnapshot(s);
+            setHistory((prev) => {
+              const next = [
+                ...prev,
+                {
+                  ts: s.timestamp,
+                  cpu: s.cpuPercent,
+                  mem: s.memPercent,
+                  swap: s.swapPercent,
+                  temp: s.maxTempC,
+                  netRx: s.totalNetRxSec,
+                  netTx: s.totalNetTxSec,
+                  diskRead: s.diskReadSec,
+                  diskWrite: s.diskWriteSec,
+                  load1: s.load1,
+                },
+              ];
+              return next.length > 120 ? next.slice(next.length - 120) : next;
+            });
+          }
+        } catch {}
+      };
+      ws.onclose = () => {
+        setWsLive(false);
+        if (!disposed) {
+          reconnectTimer = window.setTimeout(connect, 3000);
+        }
+      };
+    };
+
+    connect();
+    const overviewRefresh = window.setInterval(loadOverview, 20000);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(overviewRefresh);
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      ws?.close();
+    };
+  }, [authed, loadOverview]);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginErr('');
+    try {
+      const res = await apiFetch<{ token: string; username: string }>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ username: loginUser, password: loginPass }),
+      });
+      setToken(res.token);
+      setUsername(res.username);
+      setAuthed(true);
+    } catch (err: any) {
+      setLoginErr(err.message || 'Đăng nhập thất bại');
+    }
+  };
+
+  const handleLogout = () => {
+    clearToken();
+    setAuthed(false);
+  };
+
+  if (!authed) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
+        <div className="w-full max-w-md bg-slate-900/90 border border-slate-800 rounded-3xl p-8 shadow-2xl space-y-6">
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-cyan-400 to-indigo-500 flex items-center justify-center shadow-lg shadow-cyan-500/20">
+              <Server className="w-6 h-6 text-slate-950" />
+            </div>
+            <div>
+              <h1 className="text-xl font-bold text-white tracking-tight">NexusOps Control</h1>
+              <p className="text-xs text-slate-400">Trung tâm Quan sát & Điều hành Server</p>
+            </div>
+          </div>
+
+          <form onSubmit={handleLogin} className="space-y-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1.5">Tài khoản quản trị</label>
+              <input
+                value={loginUser}
+                onChange={(e) => setLoginUser(e.target.value)}
+                className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-cyan-500"
+                autoFocus
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1.5">Mật khẩu</label>
+              <input
+                type="password"
+                value={loginPass}
+                onChange={(e) => setLoginPass(e.target.value)}
+                placeholder="Mặc định lần đầu: tdat1234"
+                className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-cyan-500"
+              />
+            </div>
+
+            {loginErr && (
+              <div className="px-3.5 py-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-300">
+                {loginErr}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              className="w-full py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-sky-500 hover:from-cyan-400 hover:to-sky-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 cursor-pointer transition"
+            >
+              <Lock className="w-4 h-4" />
+              <span>Đăng nhập Hệ thống</span>
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  const navItems: { id: TabKey; label: string; icon: React.ReactNode; badge?: string | number }[] = [
+    { id: 'overview', label: 'Tổng quan Server', icon: <LayoutDashboard className="w-4 h-4" /> },
+    { id: 'apps', label: 'Hệ sinh thái Ứng dụng', icon: <Layers className="w-4 h-4" />, badge: apps.length || undefined },
+    { id: 'docker', label: 'Docker Containers', icon: <Box className="w-4 h-4" />, badge: dockerStatus?.available ? dockerStatus.running : undefined },
+    { id: 'ports', label: 'Ports & Sockets', icon: <Radio className="w-4 h-4" />, badge: portSummary?.listeningTcp },
+    { id: 'tunnels', label: 'Cloudflare & Gateways', icon: <Globe className="w-4 h-4" />, badge: tunnelsTotal || undefined },
+    { id: 'processes', label: 'Tiến trình & Systemd', icon: <Activity className="w-4 h-4" /> },
+    { id: 'storage', label: 'Dung lượng & Tệp / Ảnh', icon: <FolderOpen className="w-4 h-4" /> },
+    { id: 'terminal', label: 'Web Terminal (PTY)', icon: <Terminal className="w-4 h-4" /> },
+    { id: 'settings', label: 'Bảo mật & Audit Log', icon: <Shield className="w-4 h-4" /> },
+  ];
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col md:flex-row">
+      {/* Sidebar */}
+      <aside className="w-full md:w-64 bg-slate-900/90 border-b md:border-b-0 md:border-r border-slate-800/90 flex flex-col justify-between shrink-0">
+        <div>
+          <div className="p-4 border-b border-slate-800/90 flex items-center justify-between">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-400 to-indigo-500 flex items-center justify-center shadow-md shadow-cyan-500/20">
+                <Server className="w-5 h-5 text-slate-950" />
+              </div>
+              <div>
+                <div className="text-sm font-bold text-white leading-tight">NexusOps</div>
+                <div className="text-[11px] text-slate-400 font-mono truncate max-w-[140px]">
+                  {snapshot?.hostname || 'tdat-server'}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <nav className="p-2.5 space-y-1 flex md:flex-col overflow-x-auto">
+            {navItems.map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setActiveTab(item.id)}
+                  className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium transition cursor-pointer shrink-0 md:shrink ${
+                    active
+                      ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
+                      : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 border border-transparent'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5">
+                    {item.icon}
+                    <span>{item.label}</span>
+                  </div>
+                  {item.badge !== undefined && (
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-slate-800 text-slate-300">
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        {/* Bottom Live Telemetry Mini Card */}
+        <div className="hidden md:block p-3.5 border-t border-slate-800/90 space-y-3">
+          {snapshot && (
+            <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-1.5 text-[11px] font-mono">
+              <div className="flex justify-between">
+                <span className="text-slate-400">CPU:</span>
+                <span className="text-cyan-400 font-bold">{snapshot.cpuPercent}%</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">RAM:</span>
+                <span className="text-emerald-400 font-bold">{snapshot.memPercent}%</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">Net:</span>
+                <span className="text-sky-400">
+                  ↓{formatRate(snapshot.totalNetRxSec)}
+                </span>
+              </div>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between text-xs px-1">
+            <div className="flex items-center gap-1.5">
+              {wsLive ? (
+                <Wifi className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <WifiOff className="w-3.5 h-3.5 text-amber-400" />
+              )}
+              <span className="text-slate-400">{username}</span>
+            </div>
+            <button
+              onClick={handleLogout}
+              className="flex items-center gap-1 text-slate-400 hover:text-rose-400 cursor-pointer"
+              title="Đăng xuất"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Thoát</span>
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <main className="flex-1 min-w-0 p-4 md:p-6 overflow-y-auto">
+        {activeTab === 'overview' && (
+          <OverviewView
+            snapshot={snapshot}
+            history={history}
+            dockerStatus={dockerStatus}
+            portSummary={portSummary}
+            apps={apps}
+            tunnelsTotal={tunnelsTotal}
+            tunnelsHealthy={tunnelsHealthy}
+            agents={agents}
+            topProcesses={topProcesses}
+            onNavigate={(t) => setActiveTab(t as TabKey)}
+          />
+        )}
+
+        {activeTab === 'apps' && (
+          <AppsView
+            onOpenTerminalAt={(dir) => {
+              setTerminalCwd(dir);
+              setActiveTab('terminal');
+            }}
+            onBrowseFolder={(dir) => {
+              setStoragePath(dir);
+              setActiveTab('storage');
+            }}
+          />
+        )}
+
+        {activeTab === 'docker' && <DockerView />}
+
+        {activeTab === 'ports' && <PortsTunnelsView initialMode="ports" />}
+
+        {activeTab === 'tunnels' && <PortsTunnelsView initialMode="tunnels" />}
+
+        {activeTab === 'processes' && <ProcessesServicesView />}
+
+        {activeTab === 'storage' && (
+          <StorageView
+            initialPath={storagePath}
+            onOpenTerminalAt={(dir) => {
+              setTerminalCwd(dir);
+              setActiveTab('terminal');
+            }}
+          />
+        )}
+
+        {activeTab === 'terminal' && <TerminalView initialCwd={terminalCwd} />}
+
+        {activeTab === 'settings' && <SettingsAuditView currentUsername={username} />}
+      </main>
+    </div>
+  );
+}

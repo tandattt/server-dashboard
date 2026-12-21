@@ -1,0 +1,712 @@
+package api
+
+import (
+	"encoding/json"
+	"io/fs"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"server-dashboard/internal/apps"
+	"server-dashboard/internal/audit"
+	"server-dashboard/internal/auth"
+	"server-dashboard/internal/config"
+	"server-dashboard/internal/docker"
+	"server-dashboard/internal/ports"
+	"server-dashboard/internal/processes"
+	"server-dashboard/internal/services"
+	"server-dashboard/internal/storage"
+	"server-dashboard/internal/system"
+	"server-dashboard/internal/terminal"
+	"server-dashboard/internal/tunnels"
+)
+
+type Server struct {
+	cfg       *config.Config
+	authMgr   *auth.Manager
+	auditLog  *audit.Logger
+	collector *system.Collector
+	dockerCli *docker.Client
+	appsMgr   *apps.Manager
+	procMgr   *processes.Manager
+	storageEx *storage.Explorer
+	snippets  *terminal.SnippetStore
+	webFS     fs.FS
+}
+
+func NewServer(cfg *config.Config, webFS fs.FS) *Server {
+	col := system.NewCollector()
+	col.Start(2 * time.Second)
+
+	// Warm up process CPU delta once
+	pm := processes.NewManager()
+	_ = pm.List("", "cpu", 10)
+
+	return &Server{
+		cfg:       cfg,
+		authMgr:   auth.New(cfg),
+		auditLog:  audit.New(cfg.DataDir),
+		collector: col,
+		dockerCli: docker.NewClient(cfg.DockerSocketPath),
+		appsMgr:   apps.NewManager(cfg.SrcRoot, cfg.ContainerRoot, cfg.StorageRoot),
+		procMgr:   pm,
+		storageEx: storage.NewExplorer(cfg.AllowedRoots),
+		snippets:  terminal.NewSnippetStore(cfg.DataDir),
+		webFS:     webFS,
+	}
+}
+
+var wsUpgrader = websocket.Upgrader{
+	CheckOrigin: func(r *http.Request) bool { return true },
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// Auth endpoints
+	mux.HandleFunc("/api/auth/login", s.handleLogin)
+	mux.HandleFunc("/api/auth/me", s.authMgr.Middleware(s.handleMe))
+	mux.HandleFunc("/api/auth/password", s.authMgr.Middleware(s.handlePasswordChange))
+
+	// System & Live WebSocket
+	mux.HandleFunc("/api/system/overview", s.authMgr.Middleware(s.handleOverview))
+	mux.HandleFunc("/api/ws/metrics", s.authMgr.Middleware(s.handleMetricsWS))
+
+	// Applications & Compose ecosystem
+	mux.HandleFunc("/api/apps", s.authMgr.Middleware(s.handleAppsList))
+	mux.HandleFunc("/api/apps/file", s.authMgr.Middleware(s.handleAppFile))
+	mux.HandleFunc("/api/apps/action", s.authMgr.Middleware(s.handleAppAction))
+
+	// Docker Engine
+	mux.HandleFunc("/api/docker/containers", s.authMgr.Middleware(s.handleDockerContainers))
+	mux.HandleFunc("/api/docker/container/action", s.authMgr.Middleware(s.handleDockerContainerAction))
+	mux.HandleFunc("/api/docker/container/logs", s.authMgr.Middleware(s.handleDockerContainerLogs))
+	mux.HandleFunc("/api/docker/container/inspect", s.authMgr.Middleware(s.handleDockerContainerInspect))
+	mux.HandleFunc("/api/docker/resources", s.authMgr.Middleware(s.handleDockerResources))
+	mux.HandleFunc("/api/docker/images/prune", s.authMgr.Middleware(s.handleDockerPruneImages))
+	mux.HandleFunc("/api/docker/image", s.authMgr.Middleware(s.handleDockerDeleteImage))
+
+	// Ports & Prober
+	mux.HandleFunc("/api/ports", s.authMgr.Middleware(s.handlePorts))
+	mux.HandleFunc("/api/ports/probe", s.authMgr.Middleware(s.handlePortProbe))
+
+	// Tunnels & Gateways
+	mux.HandleFunc("/api/tunnels", s.authMgr.Middleware(s.handleTunnels))
+
+	// Processes
+	mux.HandleFunc("/api/processes", s.authMgr.Middleware(s.handleProcesses))
+	mux.HandleFunc("/api/processes/signal", s.authMgr.Middleware(s.handleProcessSignal))
+
+	// Systemd Services
+	mux.HandleFunc("/api/services", s.authMgr.Middleware(s.handleServices))
+	mux.HandleFunc("/api/services/action", s.authMgr.Middleware(s.handleServiceAction))
+	mux.HandleFunc("/api/services/logs", s.authMgr.Middleware(s.handleServiceLogs))
+
+	// Storage & File/Image Explorer
+	mux.HandleFunc("/api/storage/roots", s.authMgr.Middleware(s.handleStorageRoots))
+	mux.HandleFunc("/api/storage/browse", s.authMgr.Middleware(s.handleStorageBrowse))
+	mux.HandleFunc("/api/storage/preview", s.authMgr.Middleware(s.handleStoragePreview))
+	mux.HandleFunc("/api/storage/raw", s.authMgr.Middleware(s.handleStorageRaw))
+
+	// Audit Logs
+	mux.HandleFunc("/api/audit", s.authMgr.Middleware(s.handleAudit))
+
+	// Interactive Web Terminal (PTY) & Saved Quick Commands
+	mux.HandleFunc("/api/ws/terminal", s.authMgr.Middleware(s.handleTerminalWS))
+	mux.HandleFunc("/api/terminal/snippets", s.authMgr.Middleware(s.handleTerminalSnippets))
+
+	// Static SPA fallback
+	mux.HandleFunc("/", s.handleSPA)
+
+	return withCORS(mux)
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Dữ liệu không hợp lệ")
+		return
+	}
+	if !s.cfg.CheckCredentials(strings.TrimSpace(req.Username), req.Password) {
+		s.auditLog.Record("auth", "login", req.Username, "failed", "Sai tên đăng nhập hoặc mật khẩu")
+		writeErr(w, http.StatusUnauthorized, "Sai tên đăng nhập hoặc mật khẩu")
+		return
+	}
+	token, err := s.authMgr.IssueToken(req.Username, 7*24*time.Hour)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.auditLog.Record("auth", "login", req.Username, "success", "Đăng nhập thành công")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":    token,
+		"username": s.cfg.GetUsername(),
+	})
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	snap := s.collector.Latest()
+	dStatus := s.dockerCli.Status()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"username":     s.cfg.GetUsername(),
+		"isRoot":       snap.IsRoot,
+		"currentUser":  snap.CurrentUser,
+		"hostname":     snap.Hostname,
+		"dockerStatus": dStatus,
+	})
+}
+
+func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	var req struct {
+		Username        string `json:"username"`
+		CurrentPassword string `json:"currentPassword"`
+		NewPassword     string `json:"newPassword"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	if !s.cfg.CheckCredentials(s.cfg.GetUsername(), req.CurrentPassword) {
+		writeErr(w, http.StatusForbidden, "Mật khẩu hiện tại không đúng")
+		return
+	}
+	if len(req.NewPassword) < 4 {
+		writeErr(w, http.StatusBadRequest, "Mật khẩu mới phải có ít nhất 4 ký tự")
+		return
+	}
+	if err := s.cfg.UpdatePassword(strings.TrimSpace(req.Username), req.NewPassword); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.auditLog.Record("auth", "change_password", s.cfg.GetUsername(), "success", "Cập nhật thông tin đăng nhập")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": s.cfg.GetUsername()})
+}
+
+func (s *Server) buildPortHints() (map[int]ports.PortHint, map[int]string, []apps.AppProject, docker.AccessStatus) {
+	domByPort := tunnels.PortDomainMap(s.cfg.CloudflaredCfg)
+	containers, dStatus := s.dockerCli.ListContainers(false)
+	appList := s.appsMgr.Discover(domByPort, containers)
+
+	hints := make(map[int]ports.PortHint)
+	appByPort := make(map[int]string)
+
+	for p, dom := range domByPort {
+		hints[p] = ports.PortHint{PublicDomain: dom}
+	}
+	for _, app := range appList {
+		for _, ps := range app.Ports {
+			appByPort[ps.Port] = app.Name
+			h := hints[ps.Port]
+			h.AppName = app.Name
+			if h.PublicDomain == "" {
+				h.PublicDomain = ps.Domain
+			}
+			hints[ps.Port] = h
+		}
+	}
+	return hints, appByPort, appList, dStatus
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	snap := s.collector.Latest()
+	hist := s.collector.History()
+	hints, appByPort, appList, dStatus := s.buildPortHints()
+	_, portSum := ports.Scan(hints)
+	tunOv := tunnels.Inspect(s.cfg.CloudflaredCfg, s.cfg.FrpcCfg, s.cfg.FrpcLog, s.cfg.NginxSitesDir, appByPort)
+
+	runningApps := 0
+	for _, a := range appList {
+		if a.Status == "running" || a.Status == "partial" {
+			runningApps++
+		}
+	}
+	healthyTunnels := 0
+	for _, t := range tunOv.Cloudflared {
+		if t.Healthy {
+			healthyTunnels++
+		}
+	}
+	topProcs := s.procMgr.List("", "cpu", 8)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"snapshot":           snap,
+		"history":            hist,
+		"dockerStatus":       dStatus,
+		"portSummary":        portSum,
+		"apps":               appList,
+		"appsTotal":          len(appList),
+		"appsRunning":        runningApps,
+		"tunnelsTotal":       len(tunOv.Cloudflared),
+		"tunnelsHealthy":     healthyTunnels,
+		"agents":             tunOv.Agents,
+		"topProcesses":       topProcs,
+	})
+}
+
+func (s *Server) handleMetricsWS(w http.ResponseWriter, r *http.Request) {
+	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	// Send initial payload with history
+	_ = conn.WriteJSON(map[string]any{
+		"type":     "init",
+		"snapshot": s.collector.Latest(),
+		"history":  s.collector.History(),
+	})
+
+	ch := s.collector.Subscribe()
+	defer s.collector.Unsubscribe(ch)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	for {
+		select {
+		case <-done:
+			return
+		case snap, ok := <-ch:
+			if !ok {
+				return
+			}
+			_ = conn.SetWriteDeadline(time.Now().Add(4 * time.Second))
+			if err := conn.WriteJSON(map[string]any{
+				"type":     "tick",
+				"snapshot": snap,
+			}); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) handleAppsList(w http.ResponseWriter, r *http.Request) {
+	domByPort := tunnels.PortDomainMap(s.cfg.CloudflaredCfg)
+	containers, dStatus := s.dockerCli.ListContainers(false)
+	appList := s.appsMgr.Discover(domByPort, containers)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"apps":         appList,
+		"dockerStatus": dStatus,
+	})
+}
+
+func (s *Server) handleAppFile(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	file := r.URL.Query().Get("file")
+	mask := r.URL.Query().Get("mask") != "false"
+	content, err := s.appsMgr.ReadProjectFile(id, file, mask)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":      id,
+		"file":    file,
+		"masked":  mask,
+		"content": content,
+	})
+}
+
+func (s *Server) handleAppAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	var req struct {
+		ID          string `json:"id"`
+		ComposeFile string `json:"composeFile"`
+		Action      string `json:"action"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	out, err := s.appsMgr.RunComposeAction(req.ID, req.ComposeFile, req.Action)
+	if err != nil {
+		s.auditLog.Record("compose", req.Action, req.ID, "failed", err.Error())
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":  err.Error(),
+			"output": out,
+		})
+		return
+	}
+	if req.Action != "logs" && req.Action != "ps" {
+		s.auditLog.Record("compose", req.Action, req.ID, "success", "Thực thi docker compose "+req.Action)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": out})
+}
+
+func (s *Server) handleDockerContainers(w http.ResponseWriter, r *http.Request) {
+	withStats := r.URL.Query().Get("stats") == "true"
+	list, status := s.dockerCli.ListContainers(withStats)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"containers": list,
+		"status":     status,
+	})
+}
+
+func (s *Server) handleDockerContainerAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	var req struct {
+		ID     string `json:"id"`
+		Action string `json:"action"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	if err := s.dockerCli.ContainerAction(req.ID, req.Action); err != nil {
+		s.auditLog.Record("docker", req.Action, req.ID, "failed", err.Error())
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.auditLog.Record("docker", req.Action, req.ID, "success", "Container "+req.Action)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDockerContainerLogs(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	tail, _ := strconv.Atoi(r.URL.Query().Get("tail"))
+	logs, err := s.dockerCli.ContainerLogs(id, tail)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+}
+
+func (s *Server) handleDockerContainerInspect(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	data, err := s.dockerCli.InspectContainer(id)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"inspect": data})
+}
+
+func (s *Server) handleDockerResources(w http.ResponseWriter, r *http.Request) {
+	st := s.dockerCli.Status()
+	if !st.Available {
+		writeJSON(w, http.StatusOK, map[string]any{"status": st})
+		return
+	}
+	imgs, _ := s.dockerCli.ListImages()
+	vols, _ := s.dockerCli.ListVolumes()
+	nets, _ := s.dockerCli.ListNetworks()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   st,
+		"images":   imgs,
+		"volumes":  vols,
+		"networks": nets,
+	})
+}
+
+func (s *Server) handleDockerPruneImages(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	reclaimed, err := s.dockerCli.PruneUnusedImages()
+	if err != nil {
+		s.auditLog.Record("docker", "prune_images", "dangling", "failed", err.Error())
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.auditLog.Record("docker", "prune_images", "dangling", "success", "Reclaimed bytes: "+strconv.FormatUint(reclaimed, 10))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "spaceReclaimed": reclaimed})
+}
+
+func (s *Server) handleDockerDeleteImage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	id := r.URL.Query().Get("id")
+	if err := s.dockerCli.RemoveImage(id); err != nil {
+		s.auditLog.Record("docker", "remove_image", id, "failed", err.Error())
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.auditLog.Record("docker", "remove_image", id, "success", "Đã xóa Docker image")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handlePorts(w http.ResponseWriter, r *http.Request) {
+	hints, _, _, _ := s.buildPortHints()
+	list, sum := ports.Scan(hints)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ports":   list,
+		"summary": sum,
+	})
+}
+
+func (s *Server) handlePortProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	var req struct {
+		Target string `json:"target"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	res := ports.ProbeTarget(req.Target)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleTunnels(w http.ResponseWriter, r *http.Request) {
+	_, appByPort, _, _ := s.buildPortHints()
+	ov := tunnels.Inspect(s.cfg.CloudflaredCfg, s.cfg.FrpcCfg, s.cfg.FrpcLog, s.cfg.NginxSitesDir, appByPort)
+	writeJSON(w, http.StatusOK, ov)
+}
+
+func (s *Server) handleProcesses(w http.ResponseWriter, r *http.Request) {
+	search := r.URL.Query().Get("search")
+	sortBy := r.URL.Query().Get("sort")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 500 {
+		limit = 150
+	}
+	list := s.procMgr.List(search, sortBy, limit)
+	writeJSON(w, http.StatusOK, map[string]any{"processes": list})
+}
+
+func (s *Server) handleProcessSignal(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	var req struct {
+		PID    int    `json:"pid"`
+		Signal string `json:"signal"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	if err := s.procMgr.SendSignal(req.PID, req.Signal); err != nil {
+		s.auditLog.Record("process", req.Signal, strconv.Itoa(req.PID), "failed", err.Error())
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.auditLog.Record("process", req.Signal, strconv.Itoa(req.PID), "success", "Gửi tín hiệu "+req.Signal+" tới PID "+strconv.Itoa(req.PID))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleServices(w http.ResponseWriter, r *http.Request) {
+	search := r.URL.Query().Get("search")
+	onlyFeatured := r.URL.Query().Get("featured") == "true"
+	list, err := services.List(search, onlyFeatured)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"services": list,
+		"isRoot":   os.Geteuid() == 0,
+	})
+}
+
+func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	var req struct {
+		Unit   string `json:"unit"`
+		Action string `json:"action"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	if err := services.Control(req.Unit, req.Action); err != nil {
+		s.auditLog.Record("systemd", req.Action, req.Unit, "failed", err.Error())
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.auditLog.Record("systemd", req.Action, req.Unit, "success", "systemctl "+req.Action+" "+req.Unit)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
+	unit := r.URL.Query().Get("unit")
+	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
+	logs, err := services.Logs(unit, lines)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+}
+
+func (s *Server) handleStorageRoots(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"roots": s.storageEx.RootSummaries()})
+}
+
+func (s *Server) handleStorageBrowse(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Query().Get("path")
+	res, err := s.storageEx.Browse(p)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleStoragePreview(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Query().Get("path")
+	content, err := s.storageEx.ReadTextPreview(p, 128*1024)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"path": p, "content": content})
+}
+
+func (s *Server) handleStorageRaw(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Query().Get("path")
+	s.storageEx.ServeImageOrDownload(w, r, p)
+}
+
+func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"entries": s.auditLog.List()})
+}
+
+func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
+	s.auditLog.Record("terminal", "open_pty", r.URL.Query().Get("cwd"), "success", "Mở phiên Web Terminal")
+	terminal.ServeWS(w, r, s.cfg.SrcRoot)
+}
+
+func (s *Server) handleTerminalSnippets(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"snippets": s.snippets.List()})
+
+	case http.MethodPost:
+		var item terminal.Snippet
+		if err := json.NewDecoder(r.Body).Decode(&item); err != nil {
+			writeErr(w, http.StatusBadRequest, "Dữ liệu lệnh nhanh không hợp lệ")
+			return
+		}
+		saved, err := s.snippets.Upsert(item)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.auditLog.Record("terminal", "save_snippet", saved.Label, "success", saved.Command)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"snippet":  saved,
+			"snippets": s.snippets.List(),
+		})
+
+	case http.MethodPut:
+		var req struct {
+			Action    string `json:"action"` // "move" or "reset"
+			ID        string `json:"id"`
+			Direction string `json:"direction"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "Invalid JSON")
+			return
+		}
+		if req.Action == "reset" {
+			list := s.snippets.ResetDefaults()
+			s.auditLog.Record("terminal", "reset_snippets", "defaults", "success", "Khôi phục danh sách lệnh nhanh mặc định")
+			writeJSON(w, http.StatusOK, map[string]any{"snippets": list})
+			return
+		}
+		list := s.snippets.Move(req.ID, req.Direction)
+		writeJSON(w, http.StatusOK, map[string]any{"snippets": list})
+
+	case http.MethodDelete:
+		id := r.URL.Query().Get("id")
+		if err := s.snippets.Delete(id); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.auditLog.Record("terminal", "delete_snippet", id, "success", "Đã xóa lệnh nhanh")
+		writeJSON(w, http.StatusOK, map[string]any{"snippets": s.snippets.List()})
+
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+	}
+}
+
+func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
+	if s.webFS == nil {
+		http.Error(w, "Frontend build not embedded", http.StatusNotFound)
+		return
+	}
+	cleanPath := strings.TrimPrefix(r.URL.Path, "/")
+	if cleanPath == "" || cleanPath == "index.html" {
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		w.Header().Set("Pragma", "no-cache")
+		w.Header().Set("Expires", "0")
+		r.URL.Path = "/"
+		http.FileServer(http.FS(s.webFS)).ServeHTTP(w, r)
+		return
+	}
+	if f, err := s.webFS.Open(cleanPath); err == nil {
+		_ = f.Close()
+		http.FileServer(http.FS(s.webFS)).ServeHTTP(w, r)
+		return
+	}
+	// Fallback to index.html for client-side routing
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	r.URL.Path = "/"
+	http.FileServer(http.FS(s.webFS)).ServeHTTP(w, r)
+}
