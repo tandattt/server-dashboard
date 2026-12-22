@@ -117,6 +117,7 @@ export const StorageView: React.FC<Props> = ({ initialPath, onOpenTerminalAt }) 
   const { enqueueUpload, subscribeCompletion, forceOverwriteMode, setForceOverwriteMode } = useUploadManager();
   const [roots, setRoots] = useState<RootSummary[]>([]);
   const [browse, setBrowse] = useState<BrowseResponse | null>(null);
+  const [dirSizes, setDirSizes] = useState<Record<string, number>>({});
   const [selectedFile, setSelectedFile] = useState<FileEntry | null>(null);
   const [textPreview, setTextPreview] = useState<string>('');
   const [previewTruncated, setPreviewTruncated] = useState(false);
@@ -185,6 +186,19 @@ export const StorageView: React.FC<Props> = ({ initialPath, onOpenTerminalAt }) 
         setCheckedPaths(new Set());
         setFilterText('');
         setRenamingPath(null);
+
+        // Fetch child folder sizes asynchronously in background so directory opens instantaneously
+        if (res.entries?.some((ent) => ent.isDir)) {
+          apiFetch<{ sizes: Record<string, number> }>(
+            `/api/storage/dirsizes?path=${encodeURIComponent(res.currentPath)}`
+          )
+            .then((szRes) => {
+              if (szRes.sizes) {
+                setDirSizes((prev) => ({ ...prev, ...szRes.sizes }));
+              }
+            })
+            .catch(() => {});
+        }
 
         if (keepSelectionPath) {
           const found = res.entries?.find((e) => e.path === keepSelectionPath && !e.isDir);
@@ -891,9 +905,22 @@ export const StorageView: React.FC<Props> = ({ initialPath, onOpenTerminalAt }) 
                             </button>
                           </div>
                         )}
-                        <div className="text-[11px] font-mono text-slate-400 w-16 text-right">
-                          {e.isDir ? 'DIR' : formatBytes(e.size)}
-                        </div>
+                        {e.isDir ? (
+                          <div className="flex items-center justify-end gap-2 font-mono text-[11px] shrink-0">
+                            <span className="text-emerald-400/90">
+                              {dirSizes[e.path] !== undefined
+                                ? formatBytes(dirSizes[e.path])
+                                : e.size >= 0
+                                  ? formatBytes(e.size)
+                                  : '...'}
+                            </span>
+                            <span className="text-slate-500 w-7 text-right">DIR</span>
+                          </div>
+                        ) : (
+                          <div className="text-[11px] font-mono text-slate-400 w-20 text-right shrink-0">
+                            {formatBytes(e.size)}
+                          </div>
+                        )}
                       </>
                     )}
                   </div>

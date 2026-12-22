@@ -121,6 +121,7 @@ func (s *Server) Handler() http.Handler {
 	// Storage & File/Image Explorer
 	mux.HandleFunc("/api/storage/roots", s.authMgr.Middleware(s.handleStorageRoots))
 	mux.HandleFunc("/api/storage/browse", s.authMgr.Middleware(s.handleStorageBrowse))
+	mux.HandleFunc("/api/storage/dirsizes", s.authMgr.Middleware(s.handleStorageDirSizes))
 	mux.HandleFunc("/api/storage/preview", s.authMgr.Middleware(s.handleStoragePreview))
 	mux.HandleFunc("/api/storage/raw", s.authMgr.Middleware(s.handleStorageRaw))
 	mux.HandleFunc("/api/storage/upload", s.authMgr.Middleware(s.handleStorageUpload))
@@ -808,6 +809,16 @@ func (s *Server) handleStorageBrowse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleStorageDirSizes(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Query().Get("path")
+	sizes, err := s.storageEx.DirSizes(p)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sizes": sizes})
 }
 
 func (s *Server) handleStoragePreview(w http.ResponseWriter, r *http.Request) {

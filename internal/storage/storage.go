@@ -60,10 +60,17 @@ type UploadFileResult struct {
 	Overwritten bool   `json:"overwritten"`
 }
 
+type dirSizeCacheEntry struct {
+	size      int64
+	updatedAt time.Time
+}
+
 type Explorer struct {
 	allowedRoots []string
 	uploadsMu    sync.Mutex
 	uploads      map[string]*chunkUploadSession
+	sizeCacheMu  sync.RWMutex
+	dirSizeCache map[string]dirSizeCacheEntry
 }
 
 func NewExplorer(allowedRoots []string) *Explorer {
@@ -74,9 +81,71 @@ func NewExplorer(allowedRoots []string) *Explorer {
 	ex := &Explorer{
 		allowedRoots: cleaned,
 		uploads:      make(map[string]*chunkUploadSession),
+		dirSizeCache: make(map[string]dirSizeCacheEntry),
 	}
 	go ex.cleanupStaleUploadsLoop()
 	return ex
+}
+
+func (e *Explorer) getCachedDirSize(path string) (int64, bool) {
+	e.sizeCacheMu.RLock()
+	ent, ok := e.dirSizeCache[path]
+	e.sizeCacheMu.RUnlock()
+	if !ok || time.Since(ent.updatedAt) > 60*time.Second {
+		return 0, false
+	}
+	return ent.size, true
+}
+
+func (e *Explorer) computeAndCacheDirSize(path string) int64 {
+	if sz, ok := e.getCachedDirSize(path); ok {
+		return sz
+	}
+	sz, _ := quickDirStats(path, 120000)
+	e.sizeCacheMu.Lock()
+	e.dirSizeCache[path] = dirSizeCacheEntry{size: sz, updatedAt: time.Now()}
+	e.sizeCacheMu.Unlock()
+	return sz
+}
+
+// DirSizes calculates the total size of every direct child directory inside dirPath in parallel
+// with a 60-second in-memory cache so repeated visits are instantaneous.
+func (e *Explorer) DirSizes(dirPath string) (map[string]int64, error) {
+	clean, _, err := e.validatePath(dirPath)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(clean)
+	if err != nil {
+		return nil, err
+	}
+
+	var dirs []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			dirs = append(dirs, filepath.Join(clean, entry.Name()))
+		}
+	}
+
+	out := make(map[string]int64, len(dirs))
+	var outMu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 6)
+
+	for _, d := range dirs {
+		wg.Add(1)
+		go func(p string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			sz := e.computeAndCacheDirSize(p)
+			outMu.Lock()
+			out[p] = sz
+			outMu.Unlock()
+		}(d)
+	}
+	wg.Wait()
+	return out, nil
 }
 
 func (e *Explorer) RootSummaries() []RootSummary {
@@ -236,7 +305,16 @@ func (e *Explorer) Browse(dirPath string) (*BrowseResponse, error) {
 		if err != nil {
 			continue
 		}
-		list = append(list, buildFileEntry(filepath.Join(clean, name), info))
+		fullPath := filepath.Join(clean, name)
+		fe := buildFileEntry(fullPath, info)
+		if fe.IsDir {
+			if cachedSz, ok := e.getCachedDirSize(fullPath); ok {
+				fe.Size = cachedSz
+			} else {
+				fe.Size = -1
+			}
+		}
+		list = append(list, fe)
 	}
 
 	sort.Slice(list, func(i, j int) bool {
