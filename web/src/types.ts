@@ -355,3 +355,32 @@ export interface TerminalSnippet {
   color: 'slate' | 'cyan' | 'emerald' | 'amber' | 'rose' | 'purple';
 }
 
+export interface ScreenMonitorInfo {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  refreshHz: number;
+  x: number;
+  y: number;
+  scale: number;
+  primary: boolean;
+}
+
+export interface ScreenStreamMeta {
+  type: string;
+  backend: string;
+  monitors: ScreenMonitorInfo[];
+  activeMonitor: string;
+  logicalWidth: number;
+  logicalHeight: number;
+  streamWidth: number;
+  streamHeight: number;
+  fps: number;
+  quality: number;
+  scale: number;
+  cursor: boolean;
+  canControl: boolean;
+  viewers: number;
+}
+

@@ -8,6 +8,7 @@ import {
   Activity,
   FolderOpen,
   Terminal,
+  Monitor,
   Shield,
   LogOut,
   Server,
@@ -32,6 +33,7 @@ import { PortsTunnelsView } from './components/PortsTunnelsView';
 import { ProcessesServicesView } from './components/ProcessesServicesView';
 import { StorageView } from './components/StorageView';
 import { TerminalView } from './components/TerminalView';
+import { ScreenStreamView } from './components/ScreenStreamView';
 import { SettingsAuditView } from './components/SettingsAuditView';
 
 type TabKey =
@@ -43,6 +45,7 @@ type TabKey =
   | 'processes'
   | 'storage'
   | 'terminal'
+  | 'screen'
   | 'settings';
 
 export function App() {
@@ -71,6 +74,7 @@ export function App() {
   // Cross-tab context (jump directly to Terminal or File Browser at a specific project directory)
   const [terminalCwd, setTerminalCwd] = useState('/home/tdat/src');
   const [storagePath, setStoragePath] = useState('/home/tdat/src');
+  const [screenEnabled, setScreenEnabled] = useState<boolean>(false);
 
   useEffect(() => {
     const onUnauth = () => setAuthed(false);
@@ -102,6 +106,9 @@ export function App() {
     loadOverview();
     apiFetch<{ username: string }>('/api/auth/me')
       .then((r) => setUsername(r.username))
+      .catch(() => {});
+    apiFetch<{ enabled: boolean }>('/api/screen/status')
+      .then((r) => setScreenEnabled(!!r.enabled))
       .catch(() => {});
 
     let ws: WebSocket | null = null;
@@ -280,15 +287,21 @@ export function App() {
     { id: 'processes', label: 'Tiến trình & Systemd', icon: <Activity className="w-4 h-4" /> },
     { id: 'storage', label: 'Dung lượng & Tệp / Ảnh', icon: <FolderOpen className="w-4 h-4" /> },
     { id: 'terminal', label: 'Web Terminal (PTY)', icon: <Terminal className="w-4 h-4" /> },
+    {
+      id: 'screen',
+      label: 'Stream Màn Hình',
+      icon: <Monitor className="w-4 h-4" />,
+      badge: screenEnabled ? 'ON' : 'OFF',
+    },
     { id: 'settings', label: 'Bảo mật & Audit Log', icon: <Shield className="w-4 h-4" /> },
   ];
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col md:flex-row">
+    <div className="h-screen overflow-hidden bg-slate-950 text-slate-100 flex flex-col md:flex-row">
       {/* Sidebar */}
-      <aside className="w-full md:w-64 bg-slate-900/90 border-b md:border-b-0 md:border-r border-slate-800/90 flex flex-col justify-between shrink-0">
-        <div>
-          <div className="p-4 border-b border-slate-800/90 flex items-center justify-between">
+      <aside className="w-full md:w-64 md:h-full bg-slate-900/90 border-b md:border-b-0 md:border-r border-slate-800/90 flex flex-col justify-between shrink-0 overflow-hidden">
+        <div className="flex flex-col min-h-0 flex-1">
+          <div className="p-4 border-b border-slate-800/90 flex items-center justify-between shrink-0">
             <div className="flex items-center gap-2.5">
               <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-400 to-indigo-500 flex items-center justify-center shadow-md shadow-cyan-500/20">
                 <Server className="w-5 h-5 text-slate-950" />
@@ -302,7 +315,7 @@ export function App() {
             </div>
           </div>
 
-          <nav className="p-2.5 space-y-1 flex md:flex-col overflow-x-auto">
+          <nav className="p-2.5 space-y-1 flex md:flex-col overflow-x-auto md:overflow-y-auto flex-1 min-h-0">
             {navItems.map((item) => {
               const active = activeTab === item.id;
               return (
@@ -373,7 +386,13 @@ export function App() {
       </aside>
 
       {/* Main Content Area */}
-      <main className="flex-1 min-w-0 p-4 md:p-6 overflow-y-auto">
+      <main
+        className={
+          activeTab === 'screen'
+            ? 'flex-1 min-w-0 min-h-0 h-full p-1.5 md:p-2 overflow-hidden flex flex-col'
+            : 'flex-1 min-w-0 min-h-0 h-full p-4 md:p-6 overflow-y-auto'
+        }
+      >
         {activeTab === 'overview' && (
           <OverviewView
             snapshot={snapshot}
@@ -422,8 +441,11 @@ export function App() {
 
         {activeTab === 'terminal' && <TerminalView initialCwd={terminalCwd} />}
 
+        {activeTab === 'screen' && <ScreenStreamView onStreamStateChange={setScreenEnabled} />}
+
         {activeTab === 'settings' && <SettingsAuditView currentUsername={username} />}
       </main>
+
     </div>
   );
 }
