@@ -101,6 +101,20 @@ class APIClient:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read()
 
+    def fetch_screen_frame_sync(self, timeout: float = 4.0):
+        url = f"{self.base_url}/api/screen/frame"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            hdrs = {
+                "backend": resp.headers.get("X-Screen-Backend", ""),
+                "monitor": resp.headers.get("X-Screen-Monitor", ""),
+                "logicalW": int(resp.headers.get("X-Logical-Width", "1920") or 1920),
+                "logicalH": int(resp.headers.get("X-Logical-Height", "1080") or 1080),
+                "streamW": int(resp.headers.get("X-Stream-Width", "1280") or 1280),
+                "streamH": int(resp.headers.get("X-Stream-Height", "720") or 720),
+            }
+            return resp.read(), hdrs
+
     def call_async(self, method: str, path: str, body=None, on_success=None, on_error=None, timeout: float = 15.0):
         def worker():
             try:

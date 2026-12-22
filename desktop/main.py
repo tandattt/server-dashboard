@@ -18,6 +18,7 @@ from theme import apply_dark_theme, add_cls, make_btn, make_label, FeedbackManag
 from views_overview_apps import OverviewTab, AppsTab
 from views_docker_net import DockerTab, PortsTunnelsTab
 from views_ops import ProcessesServicesTab, StorageTab, TerminalTab, SettingsAuditTab
+from views_screen import ScreenStreamTab
 
 
 class NexusOpsDesktopWindow(Gtk.Window):
@@ -143,6 +144,7 @@ class NexusOpsDesktopWindow(Gtk.Window):
             ("processes", "⚡  Tiến trình & Systemd"),
             ("storage", "📁  Dung lượng & Tệp / Ảnh"),
             ("terminal", ">_  Native Terminal (PTY)"),
+            ("screen", "🖥  Stream Màn Hình"),
             ("settings", "🛡  Bảo mật & Audit Log"),
         ]
 
@@ -202,6 +204,7 @@ class NexusOpsDesktopWindow(Gtk.Window):
         self.tab_procs = ProcessesServicesTab(self.api, self.fb)
         self.tab_storage = StorageTab(self.api, self.fb, on_open_terminal=self._jump_terminal_at)
         self.tab_terminal = TerminalTab(self.api, self.fb)
+        self.tab_screen = ScreenStreamTab(self.api, self.fb)
         self.tab_settings = SettingsAuditTab(self.api, self.fb)
 
         self.stack.add_named(self.tab_overview, "overview")
@@ -212,6 +215,7 @@ class NexusOpsDesktopWindow(Gtk.Window):
         self.stack.add_named(self.tab_procs, "processes")
         self.stack.add_named(self.tab_storage, "storage")
         self.stack.add_named(self.tab_terminal, "terminal")
+        self.stack.add_named(self.tab_screen, "screen")
         self.stack.add_named(self.tab_settings, "settings")
 
         shell.pack_start(self.stack, True, True, 0)
@@ -321,6 +325,9 @@ class NexusOpsDesktopWindow(Gtk.Window):
         self.tab_storage.reload(path_override=dir_path)
 
     def switch_tab(self, tab_id: str):
+        prev_tab = self.active_tab
+        if prev_tab == "screen" and tab_id != "screen":
+            self.tab_screen.deactivate()
         self.active_tab = tab_id
         for tid, btn in self.nav_buttons.items():
             ctx = btn.get_style_context()
@@ -352,6 +359,8 @@ class NexusOpsDesktopWindow(Gtk.Window):
         elif tab_id == "terminal":
             self.tab_terminal.reload_snippets()
             self.tab_terminal.vte.grab_focus()
+        elif tab_id == "screen":
+            self.tab_screen.activate()
         elif tab_id == "settings":
             self.tab_settings.reload()
 

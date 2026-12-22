@@ -42,6 +42,10 @@ Hệ thống Web Dashboard quản trị toàn diện máy chủ Linux được t
 9. **Bảo mật & Nhật ký Quản trị (Audit Log)**
    - Xác thực bằng HMAC Token, đổi tài khoản/mật khẩu ngay trên giao diện, lưu lịch sử mọi thao tác điều khiển vào `data/audit.json`.
 
+10. **Stream Màn Hình & Điều Khiển Trực Tiếp (Live KVM — Wayland PipeWire / X11)**
+   - Truyền trực tiếp màn hình máy chủ thời gian thực qua WebSocket nhị phân độ trễ thấp (tích hợp sẵn `org.gnome.Mutter.ScreenCast` + `RemoteDesktop` + `PipeWire` / `GStreamer`, tự động bật/tắt tiến trình capture theo nhu cầu — `0% CPU` khi không có người xem).
+   - Thao tác trực tiếp chuột (di chuyển, click trái/phải/giữa, kéo thả, cuộn trang), bàn phím vật lý đầy đủ keycode Linux `evdev`, thanh phím tắt hệ thống (`Super`, `Alt+Tab`, `Ctrl+Alt+T`, `Alt+F4`, `Super+L`...), ô gõ/dán văn bản nhanh, chụp ảnh màn hình `.jpg` và tùy chỉnh độ phân giải / FPS / chất lượng JPEG ngay khi đang xem.
+
 ---
 
 ## Cách Build & Chạy
