@@ -291,7 +291,12 @@ export function App() {
       id: 'storage',
       label: 'Dung lượng & Tệp / Ảnh',
       icon: <FolderOpen className="w-4 h-4" />,
-      badge: uploadSummary.activeCount > 0 ? `↑${uploadSummary.overallPercent}%` : undefined,
+      badge:
+        uploadSummary.activeCount > 0
+          ? `↑${uploadSummary.overallPercent}%`
+          : uploadSummary.pausedCount > 0
+            ? `⏸${uploadSummary.overallPercent}%`
+            : undefined,
     },
     { id: 'terminal', label: 'Web Terminal (PTY)', icon: <Terminal className="w-4 h-4" /> },
     {

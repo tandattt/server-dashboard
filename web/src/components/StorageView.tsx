@@ -20,6 +20,7 @@ import {
   RefreshCw,
   AlertTriangle,
   FolderUp,
+  Zap,
 } from 'lucide-react';
 import { RootSummary, BrowseResponse, FileEntry } from '../types';
 import { apiFetch, formatBytes, rawFileUrl } from '../api';
@@ -113,7 +114,7 @@ async function extractDroppedFiles(dt: DataTransfer): Promise<QueuedFile[]> {
 
 export const StorageView: React.FC<Props> = ({ initialPath, onOpenTerminalAt }) => {
   const { toast, confirmDialog } = useFeedback();
-  const { enqueueUpload, subscribeCompletion } = useUploadManager();
+  const { enqueueUpload, subscribeCompletion, forceOverwriteMode, setForceOverwriteMode } = useUploadManager();
   const [roots, setRoots] = useState<RootSummary[]>([]);
   const [browse, setBrowse] = useState<BrowseResponse | null>(null);
   const [selectedFile, setSelectedFile] = useState<FileEntry | null>(null);
@@ -637,6 +638,23 @@ export const StorageView: React.FC<Props> = ({ initialPath, onOpenTerminalAt }) 
                 <span>Tải thư mục</span>
               </button>
               <button
+                type="button"
+                onClick={() => setForceOverwriteMode(!forceOverwriteMode)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition ${
+                  forceOverwriteMode
+                    ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/35 text-amber-200'
+                    : 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/35 text-emerald-200'
+                }`}
+                title={
+                  forceOverwriteMode
+                    ? 'Đang bật Buộc ghi đè hết: luôn tải lại toàn bộ tệp kể cả khi chưa thay đổi. Bấm để chuyển về Smart Sync.'
+                    : 'Đang bật Smart Sync & Resume: tự bỏ qua tệp giống hệt, nối tiếp tệp tải dở từ % cũ, chỉ tải mới tệp có thay đổi. Bấm nếu muốn Buộc ghi đè hết.'
+                }
+              >
+                <Zap className="w-3.5 h-3.5" />
+                <span>{forceOverwriteMode ? 'Chế độ: Buộc ghi đè' : 'Smart Sync & Tải tiếp'}</span>
+              </button>
+              <button
                 onClick={() => {
                   setCreateMode(createMode === 'dir' ? null : 'dir');
                   setCreateName('');
@@ -728,7 +746,9 @@ export const StorageView: React.FC<Props> = ({ initialPath, onOpenTerminalAt }) 
               <span>Chọn tất cả ({filteredEntries.length})</span>
             </label>
             <span className="text-slate-500 truncate ml-2">
-              Kéo thả nhiều tệp / thư mục vào đây (tự ghi đè trùng)
+              {forceOverwriteMode
+                ? 'Kéo thả tệp / thư mục (đang bật Buộc ghi đè toàn bộ)'
+                : 'Kéo thả tệp / thư mục (tự bỏ qua tệp giống & nối tiếp tệp tải dở)'}
             </span>
           </div>
 
