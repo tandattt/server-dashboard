@@ -229,7 +229,7 @@ func (e *Explorer) Browse(dirPath string) (*BrowseResponse, error) {
 	var list []FileEntry
 	for _, entry := range entries {
 		name := entry.Name()
-		if strings.HasPrefix(name, ".nexus-upload-") || strings.HasPrefix(name, ".nexus-part-") {
+		if strings.HasPrefix(name, ".nexus-upload-") || strings.HasPrefix(name, ".nexus-part-") || strings.HasPrefix(name, ".nexus-resume-") {
 			continue
 		}
 		info, err := entry.Info()

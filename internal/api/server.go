@@ -122,6 +122,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/storage/preview", s.authMgr.Middleware(s.handleStoragePreview))
 	mux.HandleFunc("/api/storage/raw", s.authMgr.Middleware(s.handleStorageRaw))
 	mux.HandleFunc("/api/storage/upload", s.authMgr.Middleware(s.handleStorageUpload))
+	mux.HandleFunc("/api/storage/upload/preflight", s.authMgr.Middleware(s.handleStorageUploadPreflight))
 	mux.HandleFunc("/api/storage/upload/chunk", s.authMgr.Middleware(s.handleStorageUploadChunk))
 	mux.HandleFunc("/api/storage/write", s.authMgr.Middleware(s.handleStorageWrite))
 	mux.HandleFunc("/api/storage/delete", s.authMgr.Middleware(s.handleStorageDelete))
@@ -866,6 +867,28 @@ func (s *Server) handleStorageUpload(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleStorageUploadPreflight(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	var req struct {
+		Dir            string                     `json:"dir"`
+		ForceOverwrite bool                       `json:"forceOverwrite"`
+		Items          []storage.PreflightItemReq `json:"items"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	results, err := s.storageEx.PreflightUpload(req.Dir, req.Items, req.ForceOverwrite)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "results": results})
+}
+
 func (s *Server) handleStorageUploadChunk(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -875,21 +898,28 @@ func (s *Server) handleStorageUploadChunk(w http.ResponseWriter, r *http.Request
 	switch action {
 	case "init":
 		var req struct {
-			Dir       string `json:"dir"`
-			RelPath   string `json:"relPath"`
-			TotalSize int64  `json:"totalSize"`
+			Dir            string `json:"dir"`
+			RelPath        string `json:"relPath"`
+			TotalSize      int64  `json:"totalSize"`
+			QuickHash      string `json:"quickHash"`
+			ForceOverwrite bool   `json:"forceOverwrite"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "Invalid JSON")
 			return
 		}
-		id, err := s.storageEx.InitChunkUpload(req.Dir, req.RelPath, req.TotalSize)
+		id, resumeOffset, skipped, err := s.storageEx.InitChunkUpload(req.Dir, req.RelPath, req.TotalSize, req.QuickHash, req.ForceOverwrite)
 		if err != nil {
 			s.auditLog.Record("storage", "upload_init", req.Dir+"/"+req.RelPath, "failed", err.Error())
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uploadId": id})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"uploadId":     id,
+			"resumeOffset": resumeOffset,
+			"skipped":      skipped,
+		})
 
 	case "append":
 		id := r.URL.Query().Get("id")
@@ -917,13 +947,14 @@ func (s *Server) handleStorageUploadChunk(w http.ResponseWriter, r *http.Request
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		s.auditLog.Record("storage", "upload_chunk", res.Path, "success", fmt.Sprintf("Tải lên tệp lớn (%d bytes)", res.Size))
+		s.auditLog.Record("storage", "upload_chunk", res.Path, "success", fmt.Sprintf("Tải lên tệp (%d bytes)", res.Size))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file": res})
 
 	case "abort":
 		id := r.URL.Query().Get("id")
+		deletePart := r.URL.Query().Get("keep") != "1"
 		if id != "" {
-			s.storageEx.AbortChunkUpload(id)
+			s.storageEx.AbortChunkUpload(id, deletePart)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 
