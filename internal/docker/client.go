@@ -97,8 +97,9 @@ type NetworkSummary struct {
 }
 
 type Client struct {
-	socketPath string
-	httpClient *http.Client
+	socketPath   string
+	httpClient   *http.Client
+	streamClient *http.Client
 }
 
 func NewClient(socketPath string) *Client {
@@ -113,6 +114,10 @@ func NewClient(socketPath string) *Client {
 		httpClient: &http.Client{
 			Transport: transport,
 			Timeout:   8 * time.Second,
+		},
+		streamClient: &http.Client{
+			Transport: transport,
+			Timeout:   0,
 		},
 	}
 }
@@ -385,6 +390,88 @@ func (c *Client) ContainerLogs(id string, tail int) (string, error) {
 		return "", fmt.Errorf("docker logs %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	return demuxDockerLogs(raw), nil
+}
+
+// StreamContainerLogs follows container stdout/stderr in realtime over the Docker Unix socket
+// until ctx is cancelled or the container stops.
+func (c *Client) StreamContainerLogs(ctx context.Context, id string, tail int, onChunk func(text string) error) error {
+	if tail <= 0 || tail > 2000 {
+		tail = 250
+	}
+	path := fmt.Sprintf("/containers/%s/logs?stdout=true&stderr=true&timestamps=true&follow=true&tail=%d", url.PathEscape(id), tail)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker"+path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.streamClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("docker logs %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+
+	// Read first 8 bytes to detect whether Docker is sending multiplexed frames or raw TTY output
+	hdr := make([]byte, 8)
+	n, err := io.ReadFull(resp.Body, hdr)
+	if err != nil {
+		if n > 0 {
+			_ = onChunk(string(hdr[:n]))
+		}
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil
+		}
+		return err
+	}
+
+	isMultiplexed := (hdr[0] <= 2) && hdr[1] == 0 && hdr[2] == 0 && hdr[3] == 0
+	if !isMultiplexed {
+		// Raw TTY stream
+		if err := onChunk(string(hdr)); err != nil {
+			return err
+		}
+		buf := make([]byte, 8192)
+		for {
+			rn, rerr := resp.Body.Read(buf)
+			if rn > 0 {
+				if cerr := onChunk(string(buf[:rn])); cerr != nil {
+					return cerr
+				}
+			}
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					return nil
+				}
+				return rerr
+			}
+		}
+	}
+
+	// Multiplexed Docker log frame loop: [streamType, 0, 0, 0, uint32_be(size)] + payload
+	for {
+		frameLen := int(hdr[4])<<24 | int(hdr[5])<<16 | int(hdr[6])<<8 | int(hdr[7])
+		if frameLen > 0 && frameLen <= 4*1024*1024 {
+			payload := make([]byte, frameLen)
+			if _, rerr := io.ReadFull(resp.Body, payload); rerr != nil {
+				if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+					return nil
+				}
+				return rerr
+			}
+			if cerr := onChunk(string(payload)); cerr != nil {
+				return cerr
+			}
+		}
+		if _, rerr := io.ReadFull(resp.Body, hdr); rerr != nil {
+			if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+				return nil
+			}
+			return rerr
+		}
+	}
 }
 
 func (c *Client) InspectContainer(id string) (map[string]any, error) {

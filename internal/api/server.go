@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -93,6 +94,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/docker/containers", s.authMgr.Middleware(s.handleDockerContainers))
 	mux.HandleFunc("/api/docker/container/action", s.authMgr.Middleware(s.handleDockerContainerAction))
 	mux.HandleFunc("/api/docker/container/logs", s.authMgr.Middleware(s.handleDockerContainerLogs))
+	mux.HandleFunc("/api/ws/docker/logs", s.authMgr.Middleware(s.handleDockerContainerLogsWS))
 	mux.HandleFunc("/api/docker/container/inspect", s.authMgr.Middleware(s.handleDockerContainerInspect))
 	mux.HandleFunc("/api/docker/resources", s.authMgr.Middleware(s.handleDockerResources))
 	mux.HandleFunc("/api/docker/images/prune", s.authMgr.Middleware(s.handleDockerPruneImages))
@@ -489,6 +491,47 @@ func (s *Server) handleDockerContainerLogs(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+}
+
+func (s *Server) handleDockerContainerLogsWS(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "Thiếu container id")
+		return
+	}
+	tail, _ := strconv.Atoi(r.URL.Query().Get("tail"))
+	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	// Detect client disconnect promptly so Docker follow stream stops immediately
+	go func() {
+		defer cancel()
+		for {
+			if _, _, rerr := conn.ReadMessage(); rerr != nil {
+				return
+			}
+		}
+	}()
+
+	err = s.dockerCli.StreamContainerLogs(ctx, id, tail, func(chunk string) error {
+		_ = conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+		return conn.WriteJSON(map[string]any{
+			"type": "log",
+			"data": chunk,
+		})
+	})
+	if err != nil && ctx.Err() == nil {
+		_ = conn.WriteJSON(map[string]any{
+			"type":  "error",
+			"error": err.Error(),
+		})
+	}
 }
 
 func (s *Server) handleDockerContainerInspect(w http.ResponseWriter, r *http.Request) {

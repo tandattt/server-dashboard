@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Box,
   Play,
@@ -15,6 +15,8 @@ import {
   Check,
   X,
   Pause,
+  ArrowDown,
+  Search,
 } from 'lucide-react';
 import {
   ContainerSummary,
@@ -23,7 +25,7 @@ import {
   VolumeSummary,
   NetworkSummary,
 } from '../types';
-import { apiFetch, formatBytes } from '../api';
+import { apiFetch, formatBytes, wsUrl } from '../api';
 import { useFeedback } from './Feedback';
 
 export const DockerView: React.FC = () => {
@@ -41,6 +43,21 @@ export const DockerView: React.FC = () => {
   const [drawerTitle, setDrawerTitle] = useState('');
   const [drawerContent, setDrawerContent] = useState('');
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerMode, setDrawerMode] = useState<'logs' | 'inspect'>('inspect');
+
+  // Realtime Docker logs state
+  const [logContainerId, setLogContainerId] = useState<string | null>(null);
+  const [logLive, setLogLive] = useState(false);
+  const [logPaused, setLogPaused] = useState(false);
+  const [logAutoScroll, setLogAutoScroll] = useState(true);
+  const [logFilter, setLogFilter] = useState('');
+  const logPausedRef = useRef(false);
+  const logBoxRef = useRef<HTMLPreElement | null>(null);
+  const logWsRef = useRef<WebSocket | null>(null);
+
+  useEffect(() => {
+    logPausedRef.current = logPaused;
+  }, [logPaused]);
 
   const loadContainers = async () => {
     setLoading(true);
@@ -115,20 +132,75 @@ export const DockerView: React.FC = () => {
     }
   };
 
-  const showLogs = async (c: ContainerSummary) => {
-    try {
-      const res = await apiFetch<{ logs: string }>(`/api/docker/container/logs?id=${c.id}&tail=300`);
-      setDrawerTitle(`Container Logs — ${c.name} (${c.shortId})`);
-      setDrawerContent(res.logs || '(Container chưa có log)');
-      setDrawerOpen(true);
-    } catch (e: any) {
-      toast.error(`Không thể đọc log của "${c.name}"`, e.message);
+  const closeDrawer = () => {
+    setDrawerOpen(false);
+    setLogContainerId(null);
+    setLogLive(false);
+    logWsRef.current?.close();
+    logWsRef.current = null;
+  };
+
+  // Live WebSocket stream for container logs
+  useEffect(() => {
+    if (!drawerOpen || drawerMode !== 'logs' || !logContainerId) {
+      logWsRef.current?.close();
+      logWsRef.current = null;
+      setLogLive(false);
+      return;
     }
+
+    const ws = new WebSocket(wsUrl('/api/ws/docker/logs', { id: logContainerId, tail: '250' }));
+    logWsRef.current = ws;
+
+    ws.onopen = () => setLogLive(true);
+    ws.onmessage = (ev) => {
+      if (logPausedRef.current) return;
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'log' && typeof msg.data === 'string') {
+          setDrawerContent((prev) => {
+            const next = prev + msg.data;
+            // Keep latest ~260 KB to keep browser snappy on high-volume containers
+            return next.length > 260000 ? next.slice(next.length - 220000) : next;
+          });
+        } else if (msg.type === 'error' && msg.error) {
+          setDrawerContent((prev) => `${prev}\n[Lỗi stream log]: ${msg.error}\n`);
+        }
+      } catch {}
+    };
+    ws.onclose = () => setLogLive(false);
+
+    return () => {
+      ws.close();
+      if (logWsRef.current === ws) logWsRef.current = null;
+    };
+  }, [drawerOpen, drawerMode, logContainerId]);
+
+  // Keep newest logs pinned at the bottom automatically (running bottom-up!)
+  useEffect(() => {
+    if (!drawerOpen || drawerMode !== 'logs' || !logAutoScroll) return;
+    const el = logBoxRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [drawerContent, drawerOpen, drawerMode, logAutoScroll, logFilter]);
+
+  const showLogs = (c: ContainerSummary) => {
+    setDrawerMode('logs');
+    setDrawerTitle(`Live Logs — ${c.name} (${c.shortId})`);
+    setDrawerContent('');
+    setLogFilter('');
+    setLogPaused(false);
+    setLogAutoScroll(true);
+    setLogContainerId(c.id);
+    setDrawerOpen(true);
   };
 
   const showInspect = async (c: ContainerSummary) => {
     try {
       const res = await apiFetch<{ inspect: any }>(`/api/docker/container/inspect?id=${c.id}`);
+      setLogContainerId(null);
+      setDrawerMode('inspect');
       setDrawerTitle(`Docker Inspect — ${c.name}`);
       setDrawerContent(JSON.stringify(res.inspect, null, 2));
       setDrawerOpen(true);
@@ -491,20 +563,135 @@ export const DockerView: React.FC = () => {
 
       {/* Logs / Inspect Modal */}
       {drawerOpen && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-5xl max-h-[85vh] flex flex-col shadow-2xl">
-            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-800">
-              <h3 className="text-sm font-bold text-white font-mono">{drawerTitle}</h3>
-              <button
-                onClick={() => setDrawerOpen(false)}
-                className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+        <div
+          onClick={closeDrawer}
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-5xl h-[85vh] flex flex-col shadow-2xl overflow-hidden"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-800 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <h3 className="text-sm font-bold text-white font-mono truncate">{drawerTitle}</h3>
+                {drawerMode === 'logs' && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                      logPaused
+                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                        : logLive
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                          : 'bg-slate-800 text-slate-400 border-slate-700'
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        logPaused ? 'bg-amber-400' : logLive ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'
+                      }`}
+                    />
+                    {logPaused ? 'TẠM DỪNG' : logLive ? 'REALTIME' : 'ĐÃ ĐÓNG'}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {drawerMode === 'logs' && (
+                  <>
+                    <div className="relative">
+                      <Search className="w-3 h-3 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        value={logFilter}
+                        onChange={(e) => setLogFilter(e.target.value)}
+                        placeholder="Lọc dòng log..."
+                        className="pl-7 pr-2.5 py-1 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 w-36 sm:w-44 focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
+                    <button
+                      onClick={() => setLogPaused((p) => !p)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-medium border flex items-center gap-1 cursor-pointer transition ${
+                        logPaused
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/35'
+                          : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+                      }`}
+                    >
+                      {logPaused ? <Play className="w-3 h-3" /> : <Pause className="w-3 h-3" />}
+                      <span>{logPaused ? 'Tiếp tục' : 'Tạm dừng'}</span>
+                    </button>
+                    <button
+                      onClick={() => setDrawerContent('')}
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
+                    >
+                      Xóa
+                    </button>
+                  </>
+                )}
+                <button
+                  onClick={() => {
+                    navigator.clipboard?.writeText(drawerContent);
+                    toast.success('Đã copy nội dung vào Clipboard');
+                  }}
+                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                  title="Copy toàn bộ"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  onClick={closeDrawer}
+                  className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
-            <pre className="p-5 text-xs font-mono text-slate-200 overflow-auto flex-1 whitespace-pre-wrap bg-slate-950/90">
-              {drawerContent}
-            </pre>
+
+            <div className="relative flex-1 min-h-0 flex flex-col bg-slate-950/95">
+              <pre
+                ref={logBoxRef}
+                onScroll={(e) => {
+                  if (drawerMode !== 'logs') return;
+                  const el = e.currentTarget;
+                  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+                  if (atBottom !== logAutoScroll) {
+                    setLogAutoScroll(atBottom);
+                  }
+                }}
+                className="p-4 text-xs font-mono text-slate-200 overflow-auto flex-1 whitespace-pre-wrap leading-relaxed flex flex-col"
+              >
+                <div className={drawerMode === 'logs' ? 'mt-auto' : ''}>
+                  {(() => {
+                    if (!drawerContent) {
+                      return drawerMode === 'logs'
+                        ? '(Đang chờ dòng log mới từ container...)'
+                        : '(Không có dữ liệu)';
+                    }
+                    if (drawerMode === 'logs' && logFilter.trim()) {
+                      const q = logFilter.trim().toLowerCase();
+                      const filtered = drawerContent
+                        .split('\n')
+                        .filter((line) => line.toLowerCase().includes(q))
+                        .join('\n');
+                      return filtered || `(Không có dòng log nào khớp "${logFilter}")`;
+                    }
+                    return drawerContent;
+                  })()}
+                </div>
+              </pre>
+
+              {drawerMode === 'logs' && !logAutoScroll && (
+                <button
+                  onClick={() => {
+                    setLogAutoScroll(true);
+                    if (logBoxRef.current) {
+                      logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+                    }
+                  }}
+                  className="absolute bottom-4 right-5 px-3 py-1.5 rounded-full bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs shadow-xl flex items-center gap-1.5 cursor-pointer transition"
+                >
+                  <ArrowDown className="w-3.5 h-3.5" />
+                  <span>Cuộn xuống mới nhất</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}
