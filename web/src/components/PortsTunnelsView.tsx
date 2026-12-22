@@ -14,8 +14,11 @@ import {
   RotateCw,
   Trash2,
   Pencil,
+  SlidersHorizontal,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
-import { PortEntry, ConnectionSummary, ProbeResult, TunnelsOverview } from '../types';
+import { PortEntry, ConnectionSummary, ProbeResult, TunnelsOverview, CloudflaredOriginRequest } from '../types';
 import { apiFetch } from '../api';
 import { useFeedback } from './Feedback';
 
@@ -34,10 +37,38 @@ export const PortsTunnelsView: React.FC<{ initialMode?: 'ports' | 'tunnels' }> =
   // Cloudflare add/edit route state
   const [cfHostname, setCfHostname] = useState('');
   const [cfProtocol, setCfProtocol] = useState<'http' | 'https' | 'tcp'>('http');
+  const [cfHost, setCfHost] = useState('');
   const [cfPort, setCfPort] = useState('');
   const [cfAutoRestart, setCfAutoRestart] = useState(true);
+  const [cfShowAdv, setCfShowAdv] = useState(false);
+  const [cfHttpHostHeader, setCfHttpHostHeader] = useState('');
+  const [cfOriginServerName, setCfOriginServerName] = useState('');
+  const [cfConnectTimeout, setCfConnectTimeout] = useState('');
+  const [cfNoTLSVerify, setCfNoTLSVerify] = useState(false);
+  const [cfHttp2Origin, setCfHttp2Origin] = useState(false);
+  const [cfDisableChunked, setCfDisableChunked] = useState(false);
   const [cfSaving, setCfSaving] = useState(false);
   const [cfRestarting, setCfRestarting] = useState(false);
+
+  const hasAdvConfig = Boolean(
+    cfHost.trim() ||
+      cfHttpHostHeader.trim() ||
+      cfOriginServerName.trim() ||
+      cfConnectTimeout.trim() ||
+      cfNoTLSVerify ||
+      cfHttp2Origin ||
+      cfDisableChunked
+  );
+
+  const resetAdvConfig = () => {
+    setCfHost('');
+    setCfHttpHostHeader('');
+    setCfOriginServerName('');
+    setCfConnectTimeout('');
+    setCfNoTLSVerify(false);
+    setCfHttp2Origin(false);
+    setCfDisableChunked(false);
+  };
 
   // Interactive Port / HTTP tester
   const [probeTarget, setProbeTarget] = useState('127.0.0.1:5004');
@@ -96,6 +127,14 @@ export const PortsTunnelsView: React.FC<{ initialMode?: 'ports' | 'tunnels' }> =
     }
     setCfSaving(true);
     try {
+      const originRequest: CloudflaredOriginRequest = {};
+      if (cfHttpHostHeader.trim()) originRequest.httpHostHeader = cfHttpHostHeader.trim();
+      if (cfOriginServerName.trim()) originRequest.originServerName = cfOriginServerName.trim();
+      if (cfConnectTimeout.trim()) originRequest.connectTimeout = cfConnectTimeout.trim();
+      if (cfNoTLSVerify) originRequest.noTLSVerify = true;
+      if (cfHttp2Origin) originRequest.http2Origin = true;
+      if (cfDisableChunked) originRequest.disableChunkedEncoding = true;
+
       const res = await apiFetch<{
         service: string;
         restarted: boolean;
@@ -107,13 +146,17 @@ export const PortsTunnelsView: React.FC<{ initialMode?: 'ports' | 'tunnels' }> =
         body: JSON.stringify({
           hostname: cfHostname.trim(),
           protocol: cfProtocol,
+          host: cfHost.trim(),
           port: portNum,
+          originRequest: Object.keys(originRequest).length > 0 ? originRequest : undefined,
           restart: cfAutoRestart,
         }),
       });
       if (res.overview) setTunnelsData(res.overview);
       setCfHostname('');
       setCfPort('');
+      resetAdvConfig();
+      setCfShowAdv(false);
       if (cfAutoRestart && !res.restarted && res.restartMessage) {
         toast.warning(`Đã lưu ${cfHostname.trim()} → ${res.service}`, res.restartMessage);
       } else {
@@ -434,49 +477,177 @@ export const PortsTunnelsView: React.FC<{ initialMode?: 'ports' | 'tunnels' }> =
             {/* Add / Update Domain & Port Form */}
             <form
               onSubmit={saveCloudflaredRoute}
-              className="bg-slate-950/85 border border-indigo-500/30 rounded-xl p-3 flex flex-wrap items-center gap-2"
+              className="bg-slate-950/85 border border-indigo-500/30 rounded-xl p-3 space-y-2.5"
             >
-              <input
-                value={cfHostname}
-                onChange={(e) => setCfHostname(e.target.value)}
-                placeholder="Tên miền (VD: panel.tdat.site)"
-                className="flex-1 min-w-[200px] px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-white focus:outline-none focus:border-indigo-400"
-              />
-              <select
-                value={cfProtocol}
-                onChange={(e) => setCfProtocol(e.target.value as any)}
-                className="px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-cyan-300 focus:outline-none"
-              >
-                <option value="http">http://localhost:</option>
-                <option value="https">https://localhost:</option>
-                <option value="tcp">tcp://localhost:</option>
-              </select>
-              <input
-                type="number"
-                min={1}
-                max={65535}
-                value={cfPort}
-                onChange={(e) => setCfPort(e.target.value)}
-                placeholder="Port (VD: 9090)"
-                className="w-32 px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-cyan-200 focus:outline-none focus:border-indigo-400"
-              />
-              <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer px-1">
+              <div className="flex flex-wrap items-center gap-2">
                 <input
-                  type="checkbox"
-                  checked={cfAutoRestart}
-                  onChange={(e) => setCfAutoRestart(e.target.checked)}
-                  className="accent-indigo-500"
+                  value={cfHostname}
+                  onChange={(e) => setCfHostname(e.target.value)}
+                  placeholder="Tên miền (VD: panel.tdat.site)"
+                  className="flex-1 min-w-[200px] px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-white focus:outline-none focus:border-indigo-400"
                 />
-                <span>Tự Restart</span>
-              </label>
-              <button
-                type="submit"
-                disabled={cfSaving}
-                className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>{cfSaving ? 'Đang lưu...' : 'Thêm / Cập nhật'}</span>
-              </button>
+                <select
+                  value={cfProtocol}
+                  onChange={(e) => setCfProtocol(e.target.value as any)}
+                  className="px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-cyan-300 focus:outline-none"
+                >
+                  <option value="http">http://{cfHost.trim() || 'localhost'}:</option>
+                  <option value="https">https://{cfHost.trim() || 'localhost'}:</option>
+                  <option value="tcp">tcp://{cfHost.trim() || 'localhost'}:</option>
+                </select>
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={cfPort}
+                  onChange={(e) => setCfPort(e.target.value)}
+                  placeholder="Port (VD: 9090)"
+                  className="w-32 px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-cyan-200 focus:outline-none focus:border-indigo-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => setCfShowAdv((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition ${
+                    cfShowAdv || hasAdvConfig
+                      ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-200'
+                      : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
+                  }`}
+                  title="Tùy chọn nâng cao (originRequest: httpHostHeader, noTLSVerify, SNI, timeout...)"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>Nâng cao</span>
+                  {hasAdvConfig && <span className="w-1.5 h-1.5 rounded-full bg-cyan-400" />}
+                  {cfShowAdv ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                </button>
+                <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer px-1">
+                  <input
+                    type="checkbox"
+                    checked={cfAutoRestart}
+                    onChange={(e) => setCfAutoRestart(e.target.checked)}
+                    className="accent-indigo-500"
+                  />
+                  <span>Tự Restart</span>
+                </label>
+                <button
+                  type="submit"
+                  disabled={cfSaving}
+                  className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{cfSaving ? 'Đang lưu...' : 'Thêm / Cập nhật'}</span>
+                </button>
+              </div>
+
+              {cfShowAdv && (
+                <div className="pt-2.5 border-t border-slate-800/90 space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-cyan-300">
+                      Cấu hình nâng cao (tùy chọn — để trống nếu chỉ cần Domain + Port)
+                    </span>
+                    {hasAdvConfig && (
+                      <button
+                        type="button"
+                        onClick={resetAdvConfig}
+                        className="text-[11px] text-slate-400 hover:text-rose-300 cursor-pointer"
+                      >
+                        Xóa cấu hình nâng cao
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        HTTP Host Header (fix lỗi 403 / DNS Rebinding)
+                      </label>
+                      <div className="flex items-center gap-1">
+                        <input
+                          value={cfHttpHostHeader}
+                          onChange={(e) => setCfHttpHostHeader(e.target.value)}
+                          placeholder={cfPort ? `VD: localhost:${cfPort}` : 'VD: localhost:3080'}
+                          className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg font-mono text-xs text-white focus:outline-none focus:border-cyan-500"
+                        />
+                        {cfPort && (
+                          <button
+                            type="button"
+                            onClick={() => setCfHttpHostHeader(`localhost:${cfPort}`)}
+                            className="px-2 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-200 text-[10px] font-mono shrink-0 cursor-pointer"
+                            title="Điền nhanh localhost:<port>"
+                          >
+                            localhost:{cfPort}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Target Host (mặc định: localhost)
+                      </label>
+                      <input
+                        value={cfHost}
+                        onChange={(e) => setCfHost(e.target.value)}
+                        placeholder="localhost hoặc IP LAN (VD: 192.168.1.50)"
+                        className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg font-mono text-xs text-white focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Origin Server Name (SNI cho HTTPS)
+                      </label>
+                      <input
+                        value={cfOriginServerName}
+                        onChange={(e) => setCfOriginServerName(e.target.value)}
+                        placeholder="VD: internal.local"
+                        className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg font-mono text-xs text-white focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Connect Timeout (VD: 30s)
+                      </label>
+                      <input
+                        value={cfConnectTimeout}
+                        onChange={(e) => setCfConnectTimeout(e.target.value)}
+                        placeholder="30s"
+                        className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg font-mono text-xs text-white focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-4 pt-0.5 text-[11px] text-slate-300">
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={cfNoTLSVerify}
+                        onChange={(e) => setCfNoTLSVerify(e.target.checked)}
+                        className="accent-cyan-500"
+                      />
+                      <span>Bỏ qua xác thực TLS (<code>noTLSVerify</code>)</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={cfHttp2Origin}
+                        onChange={(e) => setCfHttp2Origin(e.target.checked)}
+                        className="accent-cyan-500"
+                      />
+                      <span>HTTP/2 Origin (<code>http2Origin</code>)</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={cfDisableChunked}
+                        onChange={(e) => setCfDisableChunked(e.target.checked)}
+                        className="accent-cyan-500"
+                      />
+                      <span>Tắt Chunked Encoding (<code>disableChunkedEncoding</code>)</span>
+                    </label>
+                  </div>
+                </div>
+              )}
             </form>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -506,6 +677,35 @@ export const PortsTunnelsView: React.FC<{ initialMode?: 'ports' | 'tunnels' }> =
                         <span className="text-cyan-300 font-sans font-medium">({rt.appName})</span>
                       )}
                     </div>
+                    {rt.originRequest && (
+                      <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                        {rt.originRequest.httpHostHeader && (
+                          <span className="px-1.5 py-0.5 rounded bg-cyan-500/12 border border-cyan-500/30 text-[10px] font-mono text-cyan-300">
+                            Host: {rt.originRequest.httpHostHeader}
+                          </span>
+                        )}
+                        {rt.originRequest.noTLSVerify && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-500/12 border border-amber-500/30 text-[10px] font-mono text-amber-300">
+                            noTLSVerify
+                          </span>
+                        )}
+                        {rt.originRequest.originServerName && (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-500/12 border border-indigo-500/30 text-[10px] font-mono text-indigo-300">
+                            SNI: {rt.originRequest.originServerName}
+                          </span>
+                        )}
+                        {rt.originRequest.http2Origin && (
+                          <span className="px-1.5 py-0.5 rounded bg-purple-500/12 border border-purple-500/30 text-[10px] font-mono text-purple-300">
+                            HTTP/2
+                          </span>
+                        )}
+                        {rt.originRequest.connectTimeout && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-mono text-slate-300">
+                            timeout: {rt.originRequest.connectTimeout}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
@@ -530,10 +730,19 @@ export const PortsTunnelsView: React.FC<{ initialMode?: 'ports' | 'tunnels' }> =
                       onClick={() => {
                         setCfHostname(rt.hostname);
                         setCfProtocol((rt.protocol as any) || 'http');
+                        setCfHost(rt.localHost && rt.localHost !== 'localhost' ? rt.localHost : '');
                         setCfPort(rt.localPort ? String(rt.localPort) : '');
+                        const o = rt.originRequest;
+                        setCfHttpHostHeader(o?.httpHostHeader || '');
+                        setCfOriginServerName(o?.originServerName || '');
+                        setCfConnectTimeout(o?.connectTimeout || '');
+                        setCfNoTLSVerify(Boolean(o?.noTLSVerify));
+                        setCfHttp2Origin(Boolean(o?.http2Origin));
+                        setCfDisableChunked(Boolean(o?.disableChunkedEncoding));
+                        setCfShowAdv(Boolean(o || (rt.localHost && rt.localHost !== 'localhost')));
                       }}
                       className="p-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 cursor-pointer"
-                      title="Sửa port của domain này"
+                      title="Sửa cấu hình của domain này"
                     >
                       <Pencil className="w-3.5 h-3.5" />
                     </button>

@@ -19,16 +19,76 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+type OriginRequestConfig struct {
+	HTTPHostHeader         string `yaml:"httpHostHeader,omitempty" json:"httpHostHeader,omitempty"`
+	OriginServerName       string `yaml:"originServerName,omitempty" json:"originServerName,omitempty"`
+	NoTLSVerify            bool   `yaml:"noTLSVerify,omitempty" json:"noTLSVerify,omitempty"`
+	HTTP2Origin            bool   `yaml:"http2Origin,omitempty" json:"http2Origin,omitempty"`
+	DisableChunkedEncoding bool   `yaml:"disableChunkedEncoding,omitempty" json:"disableChunkedEncoding,omitempty"`
+	ConnectTimeout         string `yaml:"connectTimeout,omitempty" json:"connectTimeout,omitempty"`
+}
+
+func (o *OriginRequestConfig) IsEmpty() bool {
+	if o == nil {
+		return true
+	}
+	return strings.TrimSpace(o.HTTPHostHeader) == "" &&
+		strings.TrimSpace(o.OriginServerName) == "" &&
+		strings.TrimSpace(o.ConnectTimeout) == "" &&
+		!o.NoTLSVerify &&
+		!o.HTTP2Origin &&
+		!o.DisableChunkedEncoding
+}
+
+func sanitizeOriginRequest(in *OriginRequestConfig) (*OriginRequestConfig, error) {
+	if in == nil || in.IsEmpty() {
+		return nil, nil
+	}
+	cleanStr := func(s string) (string, error) {
+		s = strings.TrimSpace(s)
+		if strings.ContainsAny(s, "\r\n") {
+			return "", errors.New("giá trị originRequest không được chứa ký tự xuống dòng")
+		}
+		return s, nil
+	}
+	hostHdr, err := cleanStr(in.HTTPHostHeader)
+	if err != nil {
+		return nil, err
+	}
+	sni, err := cleanStr(in.OriginServerName)
+	if err != nil {
+		return nil, err
+	}
+	timeout, err := cleanStr(in.ConnectTimeout)
+	if err != nil {
+		return nil, err
+	}
+	out := &OriginRequestConfig{
+		HTTPHostHeader:         hostHdr,
+		OriginServerName:       sni,
+		NoTLSVerify:            in.NoTLSVerify,
+		HTTP2Origin:            in.HTTP2Origin,
+		DisableChunkedEncoding: in.DisableChunkedEncoding,
+		ConnectTimeout:         timeout,
+	}
+	if out.IsEmpty() {
+		return nil, nil
+	}
+	return out, nil
+}
+
 type CloudflaredRoute struct {
-	Hostname   string `json:"hostname"`
-	Service    string `json:"service"`
-	Protocol   string `json:"protocol"`
-	LocalPort  int    `json:"localPort"`
-	Healthy    bool   `json:"healthy"`
-	HTTPStatus int    `json:"httpStatus,omitempty"`
-	LatencyMs  int64  `json:"latencyMs"`
-	AppName    string `json:"appName,omitempty"`
-	Error      string `json:"error,omitempty"`
+	Hostname      string               `json:"hostname"`
+	Service       string               `json:"service"`
+	Protocol      string               `json:"protocol"`
+	LocalHost     string               `json:"localHost,omitempty"`
+	LocalPort     int                  `json:"localPort"`
+	OriginRequest *OriginRequestConfig `json:"originRequest,omitempty"`
+	Healthy       bool                 `json:"healthy"`
+	HTTPStatus    int                  `json:"httpStatus,omitempty"`
+	LatencyMs     int64                `json:"latencyMs"`
+	AppName       string               `json:"appName,omitempty"`
+	Error         string               `json:"error,omitempty"`
 }
 
 type FrpProxy struct {
@@ -102,8 +162,9 @@ func parseCloudflaredNoProbe(cfgPath string) (string, []CloudflaredRoute) {
 	var doc struct {
 		Tunnel  string `yaml:"tunnel"`
 		Ingress []struct {
-			Hostname string `yaml:"hostname"`
-			Service  string `yaml:"service"`
+			Hostname      string               `yaml:"hostname"`
+			Service       string               `yaml:"service"`
+			OriginRequest *OriginRequestConfig `yaml:"originRequest,omitempty"`
 		} `yaml:"ingress"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
@@ -116,9 +177,13 @@ func parseCloudflaredNoProbe(cfgPath string) (string, []CloudflaredRoute) {
 			continue
 		}
 		proto := "http"
+		host := "localhost"
 		port := 0
 		if u, err := url.Parse(ing.Service); err == nil {
 			proto = u.Scheme
+			if h := u.Hostname(); h != "" {
+				host = h
+			}
 			if p := u.Port(); p != "" {
 				port, _ = strconv.Atoi(p)
 			} else if proto == "http" {
@@ -127,11 +192,18 @@ func parseCloudflaredNoProbe(cfgPath string) (string, []CloudflaredRoute) {
 				port = 443
 			}
 		}
+		var origReq *OriginRequestConfig
+		if ing.OriginRequest != nil && !ing.OriginRequest.IsEmpty() {
+			cp := *ing.OriginRequest
+			origReq = &cp
+		}
 		routes = append(routes, CloudflaredRoute{
-			Hostname:  ing.Hostname,
-			Service:   ing.Service,
-			Protocol:  proto,
-			LocalPort: port,
+			Hostname:      ing.Hostname,
+			Service:       ing.Service,
+			Protocol:      proto,
+			LocalHost:     host,
+			LocalPort:     port,
+			OriginRequest: origReq,
 		})
 	}
 	return doc.Tunnel, routes
@@ -362,8 +434,9 @@ func readTail(path string, maxLines int) string {
 var validHostnameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
 
 type cfIngressEntry struct {
-	Hostname string `yaml:"hostname,omitempty"`
-	Service  string `yaml:"service"`
+	Hostname      string               `yaml:"hostname,omitempty"`
+	Service       string               `yaml:"service"`
+	OriginRequest *OriginRequestConfig `yaml:"originRequest,omitempty"`
 }
 
 type cfConfigDoc struct {
@@ -406,7 +479,29 @@ func writeCloudflaredDoc(cfgPath, backupDir string, doc *cfConfigDoc) error {
 	sb.WriteString("\ningress:\n")
 	for _, r := range routes {
 		sb.WriteString("  - hostname: " + r.Hostname + "\n")
-		sb.WriteString("    service: " + r.Service + "\n\n")
+		sb.WriteString("    service: " + r.Service + "\n")
+		if r.OriginRequest != nil && !r.OriginRequest.IsEmpty() {
+			sb.WriteString("    originRequest:\n")
+			if r.OriginRequest.HTTPHostHeader != "" {
+				sb.WriteString("      httpHostHeader: " + r.OriginRequest.HTTPHostHeader + "\n")
+			}
+			if r.OriginRequest.OriginServerName != "" {
+				sb.WriteString("      originServerName: " + r.OriginRequest.OriginServerName + "\n")
+			}
+			if r.OriginRequest.NoTLSVerify {
+				sb.WriteString("      noTLSVerify: true\n")
+			}
+			if r.OriginRequest.HTTP2Origin {
+				sb.WriteString("      http2Origin: true\n")
+			}
+			if r.OriginRequest.DisableChunkedEncoding {
+				sb.WriteString("      disableChunkedEncoding: true\n")
+			}
+			if r.OriginRequest.ConnectTimeout != "" {
+				sb.WriteString("      connectTimeout: " + r.OriginRequest.ConnectTimeout + "\n")
+			}
+		}
+		sb.WriteString("\n")
 	}
 	sb.WriteString("  - service: " + catchAll.Service + "\n")
 	content := []byte(sb.String())
@@ -444,7 +539,7 @@ func writeCloudflaredDoc(cfgPath, backupDir string, doc *cfConfigDoc) error {
 	return os.WriteFile(cfgPath, content, mode)
 }
 
-func UpsertCloudflaredRoute(cfgPath, backupDir, hostname, protocol string, port int, host string) (string, error) {
+func UpsertCloudflaredRoute(cfgPath, backupDir, hostname, protocol string, port int, host string, originReq *OriginRequestConfig) (string, error) {
 	h := strings.ToLower(strings.TrimSpace(hostname))
 	h = strings.TrimPrefix(h, "https://")
 	h = strings.TrimPrefix(h, "http://")
@@ -472,6 +567,13 @@ func UpsertCloudflaredRoute(cfgPath, backupDir, hostname, protocol string, port 
 	if targetHost == "" {
 		targetHost = "localhost"
 	}
+	if strings.ContainsAny(targetHost, " \t\r\n/") {
+		return "", errors.New("địa chỉ host không hợp lệ (VD: localhost hoặc 127.0.0.1)")
+	}
+	cleanOrigin, err := sanitizeOriginRequest(originReq)
+	if err != nil {
+		return "", err
+	}
 	serviceURL := fmt.Sprintf("%s://%s:%d", proto, targetHost, port)
 
 	doc, err := readCloudflaredDoc(cfgPath)
@@ -484,14 +586,16 @@ func UpsertCloudflaredRoute(cfgPath, backupDir, hostname, protocol string, port 
 		if strings.EqualFold(strings.TrimSpace(doc.Ingress[i].Hostname), h) {
 			doc.Ingress[i].Hostname = h
 			doc.Ingress[i].Service = serviceURL
+			doc.Ingress[i].OriginRequest = cleanOrigin
 			updated = true
 			break
 		}
 	}
 	if !updated {
 		doc.Ingress = append(doc.Ingress, cfIngressEntry{
-			Hostname: h,
-			Service:  serviceURL,
+			Hostname:      h,
+			Service:       serviceURL,
+			OriginRequest: cleanOrigin,
 		})
 	}
 

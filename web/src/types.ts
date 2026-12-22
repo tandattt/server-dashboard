@@ -238,11 +238,22 @@ export interface ProbeResult {
   error?: string;
 }
 
+export interface CloudflaredOriginRequest {
+  httpHostHeader?: string;
+  originServerName?: string;
+  noTLSVerify?: boolean;
+  http2Origin?: boolean;
+  disableChunkedEncoding?: boolean;
+  connectTimeout?: string;
+}
+
 export interface CloudflaredRoute {
   hostname: string;
   service: string;
   protocol: string;
+  localHost?: string;
   localPort: number;
+  originRequest?: CloudflaredOriginRequest;
   healthy: boolean;
   httpStatus?: number;
   latencyMs: number;

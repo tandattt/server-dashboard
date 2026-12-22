@@ -1143,11 +1143,12 @@ func (s *Server) handleCloudflaredRoute(w http.ResponseWriter, r *http.Request) 
 	switch r.Method {
 	case http.MethodPost:
 		var req struct {
-			Hostname string `json:"hostname"`
-			Port     int    `json:"port"`
-			Protocol string `json:"protocol"`
-			Host     string `json:"host"`
-			Restart  bool   `json:"restart"`
+			Hostname      string                       `json:"hostname"`
+			Port          int                          `json:"port"`
+			Protocol      string                       `json:"protocol"`
+			Host          string                       `json:"host"`
+			OriginRequest *tunnels.OriginRequestConfig `json:"originRequest"`
+			Restart       bool                         `json:"restart"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "Dữ liệu không hợp lệ")
@@ -1157,7 +1158,7 @@ func (s *Server) handleCloudflaredRoute(w http.ResponseWriter, r *http.Request) 
 			writeErr(w, http.StatusForbidden, "Tài khoản không được cấp quyền chỉnh sửa domain/tunnel này")
 			return
 		}
-		svcURL, err := tunnels.UpsertCloudflaredRoute(s.cfg.CloudflaredCfg, s.cfg.DataDir, req.Hostname, req.Protocol, req.Port, req.Host)
+		svcURL, err := tunnels.UpsertCloudflaredRoute(s.cfg.CloudflaredCfg, s.cfg.DataDir, req.Hostname, req.Protocol, req.Port, req.Host, req.OriginRequest)
 		if err != nil {
 			s.auditLog.RecordActor(s.actorName(r), "cloudflared", "upsert_route", req.Hostname, "failed", err.Error())
 			writeErr(w, http.StatusBadRequest, err.Error())
