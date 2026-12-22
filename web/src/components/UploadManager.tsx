@@ -242,6 +242,7 @@ interface JobRuntimeController {
   running: boolean;
   activeXHR: XMLHttpRequest | null;
   activeChunkUploadId: string | null;
+  activeSmallBatch: TrackedUploadItem[];
 }
 
 let nextJobSeq = 1;
@@ -645,17 +646,65 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
           const label = batch.length === 1 ? batch[0].relPath : `${batch[0].relPath} (+${batch.length - 1} tệp)`;
           updateJob(jobId, { currentFileName: label });
+          ctrl.activeSmallBatch = batch;
 
-          const res = await sendMicroBatchXHR(ctrl, ctrl.destDir, batch, (loaded) => {
-            reportProgress(Math.min(loaded, batchBytes));
-          });
+          try {
+            const res = await sendMicroBatchXHR(ctrl, ctrl.destDir, batch, (loaded) => {
+              reportProgress(Math.min(loaded, batchBytes));
+            });
+            ctrl.activeSmallBatch = [];
 
-          for (const b of batch) b.done = true;
-          completedBytes += batchBytes;
-          completedFiles += batch.length;
-          uploadedFiles += res.uploaded || 0;
-          overwrittenFiles += res.overwritten || 0;
-          if (res.errors?.length) allErrors.push(...res.errors);
+            for (const b of batch) b.done = true;
+            completedBytes += batchBytes;
+            completedFiles += batch.length;
+            uploadedFiles += res.uploaded || 0;
+            overwrittenFiles += res.overwritten || 0;
+            if (res.errors?.length) allErrors.push(...res.errors);
+          } catch (batchErr) {
+            ctrl.activeSmallBatch = [];
+            // Reconcile any files from this in-flight micro-batch that already finished writing on the server
+            try {
+              await new Promise((r) => window.setTimeout(r, 120));
+              await Promise.all(
+                batch.map(async (it) => {
+                  if (!it.quickHash) it.quickHash = await computeFileQuickHash(it.file);
+                })
+              );
+              const checkRes = await apiFetch<{ ok: boolean; results: PreflightItemResult[] }>(
+                '/api/storage/upload/preflight',
+                {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    dir: ctrl.destDir,
+                    forceOverwrite: false,
+                    items: batch.map((it) => ({
+                      relPath: it.relPath,
+                      size: it.file.size,
+                      quickHash: it.quickHash || '',
+                    })),
+                  }),
+                }
+              );
+              const landed = new Set(
+                (checkRes.results || []).filter((r) => r.action === 'skip').map((r) => r.relPath)
+              );
+              if (landed.size > 0) {
+                for (const b of batch) {
+                  if (landed.has(b.relPath) && !b.done) {
+                    b.done = true;
+                    completedBytes += b.file.size;
+                    completedFiles += 1;
+                  }
+                }
+                updateJob(jobId, {
+                  completedFiles,
+                  loadedBytes: completedBytes,
+                  percent: totalBytes > 0 ? Math.min(99, Math.round((completedBytes / totalBytes) * 100)) : 99,
+                });
+              }
+            } catch {}
+            throw batchErr;
+          }
 
           updateJob(jobId, {
             completedFiles,
@@ -781,6 +830,7 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         running: false,
         activeXHR: null,
         activeChunkUploadId: null,
+        activeSmallBatch: [],
       };
       controllersRef.current.set(jobId, ctrl);
 
