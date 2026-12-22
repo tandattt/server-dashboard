@@ -104,13 +104,8 @@ class ScreenStreamTab(Gtk.Box):
         self.pack_start(canvas_frame, True, True, 0)
 
     def activate(self):
-        self.api.call_async("GET", "/api/screen/status", on_success=self._on_status_loaded)
-
-    def _on_status_loaded(self, st: dict):
-        if st.get("enabled"):
-            self.start_stream()
-        else:
-            self.stop_stream()
+        # Local per-device state: desktop stays OFF by default until toggled ON locally
+        pass
 
     def deactivate(self):
         if self.streaming:
@@ -118,14 +113,10 @@ class ScreenStreamTab(Gtk.Box):
             self._send_input({"type": "release_all"})
 
     def toggle_stream(self):
-        want_on = not self.streaming
-        self.api.call_async(
-            "POST",
-            "/api/screen/toggle",
-            body={"enabled": want_on},
-            on_success=lambda st: self.start_stream() if st.get("enabled") else self.stop_stream(),
-            on_error=lambda err: self.fb.toast("Lỗi đổi trạng thái Stream", err, "error"),
-        )
+        if self.streaming:
+            self.stop_stream()
+        else:
+            self.start_stream()
 
     def start_stream(self):
         if self.streaming:

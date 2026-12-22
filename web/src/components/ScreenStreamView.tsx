@@ -27,7 +27,7 @@ import {
   Copy,
   X,
 } from 'lucide-react';
-import { apiFetch, wsUrl, formatBytes } from '../api';
+import { wsUrl, formatBytes } from '../api';
 import { ScreenStreamMeta } from '../types';
 import { useFeedback } from './Feedback';
 
@@ -193,10 +193,11 @@ const SYSTEM_MACROS: MacroButton[] = [
 
 interface Props {
   isActive?: boolean;
+  canControl?: boolean;
   onStreamStateChange?: (enabled: boolean) => void;
 }
 
-export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamStateChange }) => {
+export const ScreenStreamView: React.FC<Props> = ({ isActive = true, canControl = true, onStreamStateChange }) => {
   const { toast } = useFeedback();
   const initialPrefs = useRef<SavedScreenPrefs>(loadSavedPrefs()).current;
 
@@ -205,10 +206,8 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
-  // Persisted master Stream ON/OFF state (synced with Server settings.json + localStorage)
-  const [statusLoaded, setStatusLoaded] = useState(false);
+  // Per-device persisted Stream ON/OFF state (stored locally in this browser's localStorage — independent across devices!)
   const [streamEnabled, setStreamEnabled] = useState<boolean>(initialPrefs.enabled ?? false);
-  const [toggling, setToggling] = useState(false);
 
   const [connected, setConnected] = useState(false);
   const [sessionId, setSessionId] = useState(1);
@@ -219,7 +218,10 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
   const [barCollapsed, setBarCollapsed] = useState(false);
 
   // Persisted control & quality preferences
-  const [interactive, setInteractive] = useState<boolean>(initialPrefs.interactive ?? true);
+  const [interactive, setInteractive] = useState<boolean>(canControl ? (initialPrefs.interactive ?? true) : false);
+  useEffect(() => {
+    if (!canControl) setInteractive(false);
+  }, [canControl]);
   const [kbdFocused, setKbdFocused] = useState(false);
   const [touchRightClick, setTouchRightClick] = useState(false);
   const [fitMode, setFitMode] = useState<'fit' | 'actual'>(initialPrefs.fitMode ?? 'fit');
@@ -244,6 +246,106 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const [frameSize, setFrameSize] = useState<{ w: number; h: number }>({ w: 1440, h: 810 });
   const [viewportBox, setViewportBox] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+
+  // Local 2-finger Pinch-to-Zoom & Pan strictly on the Stream Canvas (never zooms the webpage!)
+  const [zoom, setZoom] = useState<number>(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const zoomRef = useRef<number>(1);
+  const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const isPinchingRef = useRef<boolean>(false);
+  const pinchStateRef = useRef<{
+    startDist: number;
+    startZoom: number;
+    startMidX: number;
+    startMidY: number;
+    startPanX: number;
+    startPanY: number;
+  } | null>(null);
+
+  useEffect(() => {
+    zoomRef.current = zoom;
+  }, [zoom]);
+
+  useEffect(() => {
+    panRef.current = pan;
+  }, [pan]);
+
+  const clampPan = useCallback((px: number, py: number, z: number) => {
+    if (z <= 1.01) return { x: 0, y: 0 };
+    const maxX = Math.max(80, (viewportBox.w * (z - 1)) / 2 + 40);
+    const maxY = Math.max(80, (viewportBox.h * (z - 1)) / 2 + 40);
+    return {
+      x: Math.max(-maxX, Math.min(maxX, px)),
+      y: Math.max(-maxY, Math.min(maxY, py)),
+    };
+  }, [viewportBox.h, viewportBox.w]);
+
+  // Non-passive touch listeners on viewportRef to intercept 2-finger pinch & pan without zooming the page
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+
+    const getTouchDist = (t1: Touch, t2: Touch) =>
+      Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length >= 2) {
+        e.preventDefault();
+        isPinchingRef.current = true;
+        const t1 = e.touches[0];
+        const t2 = e.touches[1];
+        pinchStateRef.current = {
+          startDist: Math.max(10, getTouchDist(t1, t2)),
+          startZoom: zoomRef.current,
+          startMidX: (t1.clientX + t2.clientX) / 2,
+          startMidY: (t1.clientY + t2.clientY) / 2,
+          startPanX: panRef.current.x,
+          startPanY: panRef.current.y,
+        };
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length >= 2 && pinchStateRef.current) {
+        e.preventDefault();
+        const t1 = e.touches[0];
+        const t2 = e.touches[1];
+        const curDist = getTouchDist(t1, t2);
+        const curMidX = (t1.clientX + t2.clientX) / 2;
+        const curMidY = (t1.clientY + t2.clientY) / 2;
+
+        const ps = pinchStateRef.current;
+        const nextZoom = Math.max(1, Math.min(4, ps.startZoom * (curDist / ps.startDist)));
+        const dx = curMidX - ps.startMidX;
+        const dy = curMidY - ps.startMidY;
+        const nextPan = clampPan(ps.startPanX + dx, ps.startPanY + dy, nextZoom);
+        setZoom(nextZoom);
+        setPan(nextPan);
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2) {
+        pinchStateRef.current = null;
+        if (e.touches.length === 0) {
+          window.setTimeout(() => {
+            isPinchingRef.current = false;
+          }, 80);
+        }
+      }
+    };
+
+    el.addEventListener('touchstart', onTouchStart, { passive: false });
+    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    el.addEventListener('touchend', onTouchEnd);
+    el.addEventListener('touchcancel', onTouchEnd);
+    return () => {
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchEnd);
+    };
+  }, [clampPan]);
 
   // Clipboard Screenshot Preview & Optional "Save As..." card state
   const [capturedShot, setCapturedShot] = useState<{
@@ -271,60 +373,25 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
     }
   }, []);
 
-  // Load persisted enabled status from backend on mount
-  useEffect(() => {
-    let cancelled = false;
-    apiFetch<{ enabled: boolean }>('/api/screen/status')
-      .then((res) => {
-        if (cancelled) return;
-        const en = !!res.enabled;
-        setStreamEnabled(en);
-        savePrefs({ enabled: en });
-        onStreamStateChange?.(en);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setStatusLoaded(true);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [onStreamStateChange]);
-
-  const toggleStreamMaster = async (nextEnabled: boolean) => {
-    if (toggling) return;
-    setToggling(true);
-    try {
-      if (!nextEnabled) {
-        sendWS({ type: 'release_all' });
-        wsRef.current?.close();
-        wsRef.current = null;
-      }
-      const res = await apiFetch<{ enabled: boolean }>('/api/screen/toggle', {
-        method: 'POST',
-        body: JSON.stringify({ enabled: nextEnabled }),
-      });
-      const en = !!res.enabled;
-      setStreamEnabled(en);
-      savePrefs({ enabled: en });
-      onStreamStateChange?.(en);
-      if (!en) {
-        setConnected(false);
-        setHasFirstFrame(false);
-        setLiveFps(0);
-        setLiveBitrate(0);
-        setPingMs(null);
-        toast.info('Đã TẮT Stream Màn Hình', 'Đã lưu trạng thái TẮT và giải phóng hoàn toàn tiến trình capture (0% CPU).');
-      } else {
-        setHasFirstFrame(false);
-        setSessionId((s) => s + 1);
-        toast.success('Đã BẬT Stream Màn Hình', 'Trạng thái BẬT đã được lưu.');
-      }
-    } catch (err: any) {
-      toast.error('Không thể đổi trạng thái Stream', err?.message);
-    } finally {
-      setToggling(false);
+  const toggleStreamDevice = (nextEnabled: boolean) => {
+    if (!nextEnabled) {
+      sendWS({ type: 'release_all' });
+      wsRef.current?.close();
+      wsRef.current = null;
+      setConnected(false);
+      setHasFirstFrame(false);
+      setLiveFps(0);
+      setLiveBitrate(0);
+      setPingMs(null);
+      toast.info('Đã TẮT Stream trên thiết bị này', 'Trạng thái TẮT đã được lưu riêng cho thiết bị này (không ảnh hưởng thiết bị khác).');
+    } else {
+      setHasFirstFrame(false);
+      setSessionId((s) => s + 1);
+      toast.success('Đã BẬT Stream trên thiết bị này', 'Trạng thái BẬT được lưu riêng trên trình duyệt này.');
     }
+    setStreamEnabled(nextEnabled);
+    savePrefs({ enabled: nextEnabled });
+    onStreamStateChange?.(nextEnabled);
   };
 
   // Keep WS alive for 5s grace when switching away so quick tab hops are 0ms instant,
@@ -438,9 +505,9 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
     };
   }, [sendWS]);
 
-  // Connect WebSocket screen stream ONLY when statusLoaded && streamEnabled && wsWanted
+  // Connect WebSocket screen stream ONLY when this device has streamEnabled && wsWanted
   useEffect(() => {
-    if (!statusLoaded || !streamEnabled || !wsWanted) {
+    if (!streamEnabled || !wsWanted) {
       wsRef.current?.close();
       wsRef.current = null;
       setConnected(false);
@@ -449,10 +516,9 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
 
     let disposed = false;
     let reconnectTimer: number | undefined;
-    let disabledByServer = false;
 
     const connect = () => {
-      if (disposed || disabledByServer) return;
+      if (disposed) return;
       const url = wsUrl('/api/ws/screen', {
         fps: String(fpsSetting),
         quality: String(qualitySetting),
@@ -473,16 +539,7 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
         if (typeof ev.data === 'string') {
           try {
             const msg = JSON.parse(ev.data);
-            if (msg.type === 'state' && typeof msg.enabled === 'boolean') {
-              if (!msg.enabled) {
-                disabledByServer = true;
-                setStreamEnabled(false);
-                savePrefs({ enabled: false });
-                onStreamStateChange?.(false);
-                setConnected(false);
-                setHasFirstFrame(false);
-              }
-            } else if (msg.type === 'meta') {
+            if (msg.type === 'meta') {
               const m = msg as ScreenStreamMeta;
               setMeta(m);
               if (m.streamWidth > 0 && m.streamHeight > 0) {
@@ -507,7 +564,7 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
 
       ws.onclose = () => {
         setConnected(false);
-        if (!disposed && !disabledByServer) {
+        if (!disposed) {
           reconnectTimer = window.setTimeout(connect, 2000);
         }
       };
@@ -525,7 +582,7 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [statusLoaded, streamEnabled, wsWanted, sessionId, renderBlob, onStreamStateChange]);
+  }, [streamEnabled, wsWanted, sessionId, renderBlob]);
 
   const applyConfig = (patch: Partial<{ fps: number; quality: number; scale: number; cursor: boolean; monitor: string }>) => {
     if (patch.fps !== undefined) {
@@ -550,9 +607,12 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
 
   const fittedCanvasStyle = (): React.CSSProperties => {
     const base: React.CSSProperties = {
-      touchAction: interactive ? 'none' : 'auto',
+      touchAction: 'none',
       cursor: interactive ? (showCursor ? 'crosshair' : 'none') : 'default',
       display: streamEnabled ? 'block' : 'none',
+      transform: zoom > 1.01 ? `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})` : undefined,
+      transformOrigin: 'center center',
+      willChange: zoom > 1.01 ? 'transform' : undefined,
     };
     if (fitMode === 'actual') {
       return {
@@ -584,7 +644,7 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!interactive || !connected || !streamEnabled) return;
+    if (!interactive || !connected || !streamEnabled || isPinchingRef.current) return;
     const pos = computeNormalizedCoords(e.clientX, e.clientY);
     if (!pos) return;
 
@@ -611,6 +671,7 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (isPinchingRef.current) return;
     if (openMenu !== 'none') setOpenMenu('none');
     canvasRef.current?.focus();
     setKbdFocused(true);
@@ -631,7 +692,7 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!interactive || !connected || !streamEnabled) return;
+    if (!interactive || !connected || !streamEnabled || isPinchingRef.current) return;
     e.preventDefault();
     try {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
@@ -865,17 +926,16 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
           {/* Left: Persistent Power Switch + Live Telemetry */}
           <div className="flex items-center gap-2 min-w-0">
             <button
-              onClick={() => toggleStreamMaster(!streamEnabled)}
-              disabled={toggling}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50 ${
+              onClick={() => toggleStreamDevice(!streamEnabled)}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border flex items-center gap-1.5 cursor-pointer transition ${
                 streamEnabled
                   ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-rose-500/20 hover:text-rose-200 hover:border-rose-500/40'
                   : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-cyan-500/20 hover:text-cyan-200 hover:border-cyan-500/40'
               }`}
               title={
                 streamEnabled
-                  ? 'Stream đang BẬT (đã lưu). Bấm để TẮT hẳn tiến trình capture (0% CPU)'
-                  : 'Stream đang TẮT (0% CPU). Bấm để BẬT Stream Màn Hình'
+                  ? 'Stream đang BẬT trên thiết bị này. Bấm để TẮT riêng trên thiết bị này'
+                  : 'Stream đang TẮT trên thiết bị này. Bấm để BẬT Stream Màn Hình'
               }
             >
               <Power className="w-3.5 h-3.5" />
@@ -942,12 +1002,13 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
           <div className="flex items-center gap-1.5">
             <button
               onClick={() => {
+                if (!canControl) return;
                 const next = !interactive;
                 setInteractive(next);
                 savePrefs({ interactive: next });
                 if (!next) sendWS({ type: 'release_all' });
               }}
-              disabled={!streamEnabled}
+              disabled={!streamEnabled || !canControl}
               className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border flex items-center gap-1 cursor-pointer transition disabled:opacity-40 ${
                 interactive
                   ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/40 hover:bg-cyan-500/30'
@@ -1225,6 +1286,7 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
       {/* Full-Viewport Remote Screen Stage */}
       <div
         ref={viewportRef}
+        style={{ touchAction: 'none' }}
         className={`flex-1 min-h-0 relative rounded-xl border transition flex items-center justify-center bg-black select-none ${
           fitMode === 'actual' && streamEnabled ? 'overflow-auto' : 'overflow-hidden'
         } ${
@@ -1307,29 +1369,28 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
           </div>
         )}
 
-        {/* Saved OFF State Card (0% CPU / 0 MB RAM) */}
-        {statusLoaded && !streamEnabled && (
+        {/* Per-Device Saved OFF State Card */}
+        {!streamEnabled && (
           <div className="max-w-md mx-auto p-6 rounded-2xl bg-slate-900/85 border border-slate-800 text-center space-y-4">
             <div className="w-12 h-12 mx-auto rounded-2xl bg-slate-800/90 border border-slate-700 flex items-center justify-center">
               <Monitor className="w-6 h-6 text-slate-400" />
             </div>
             <div className="space-y-1.5">
-              <div className="text-sm font-bold text-white">Stream Màn Hình đang TẮT</div>
+              <div className="text-sm font-bold text-white">Stream Màn Hình đang TẮT trên thiết bị này</div>
               <p className="text-xs text-slate-400 leading-relaxed">
-                Trạng thái <span className="text-amber-300 font-semibold">TẮT</span> đã được lưu trên Server — tiến trình PipeWire/GStreamer hoàn toàn không chạy (<span className="font-mono text-emerald-400">0% CPU</span>).
+                Trạng thái <span className="text-amber-300 font-semibold">TẮT</span> được lưu riêng cho từng thiết bị (bật/tắt ở đây không làm ảnh hưởng thiết bị khác).
               </p>
               <p className="text-[11px] text-slate-500 flex items-center justify-center gap-1 pt-0.5">
                 <Cpu className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                <span>Kể cả khi để BẬT, hệ thống cũng tự ngủ sau 1.5s khi bạn rời khỏi tab này.</span>
+                <span>Khi không còn thiết bị nào xem, Server tự tắt hẳn PipeWire về 0% CPU.</span>
               </p>
             </div>
             <button
-              onClick={() => toggleStreamMaster(true)}
-              disabled={toggling}
-              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-sky-500 hover:from-cyan-400 hover:to-sky-400 disabled:opacity-50 text-slate-950 font-bold text-xs inline-flex items-center gap-2 cursor-pointer transition shadow-lg shadow-cyan-500/20"
+              onClick={() => toggleStreamDevice(true)}
+              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-sky-500 hover:from-cyan-400 hover:to-sky-400 text-slate-950 font-bold text-xs inline-flex items-center gap-2 cursor-pointer transition shadow-lg shadow-cyan-500/20"
             >
               <Power className="w-4 h-4" />
-              <span>{toggling ? 'Đang bật...' : 'Bật Stream Màn Hình'}</span>
+              <span>Bật Stream Màn Hình</span>
             </button>
           </div>
         )}
@@ -1338,6 +1399,23 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamSta
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 text-slate-400 pointer-events-none">
             <div className="w-8 h-8 rounded-full border-2 border-cyan-400 border-t-transparent animate-spin" />
             <div className="text-xs font-medium">Đang khởi tạo PipeWire & đồng bộ khung hình...</div>
+          </div>
+        )}
+
+        {/* Floating Zoom Reset Pill when zoomed in via 2-finger pinch */}
+        {streamEnabled && zoom > 1.02 && (
+          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1 rounded-full bg-slate-900/90 border border-cyan-500/40 backdrop-blur-md text-xs shadow-xl">
+            <span className="font-mono font-bold text-cyan-300">{zoom.toFixed(1)}×</span>
+            <button
+              type="button"
+              onClick={() => {
+                setZoom(1);
+                setPan({ x: 0, y: 0 });
+              }}
+              className="px-2 py-0.5 rounded-full bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-200 font-semibold text-[11px] cursor-pointer"
+            >
+              Reset 1×
+            </button>
           </div>
         )}
 

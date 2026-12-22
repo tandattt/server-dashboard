@@ -10,11 +10,14 @@ import {
   Terminal,
   Monitor,
   Shield,
+  Users,
   LogOut,
   Server,
   Wifi,
   WifiOff,
   Lock,
+  Menu,
+  X,
 } from 'lucide-react';
 import {
   Snapshot,
@@ -25,7 +28,7 @@ import {
   AgentStatus,
   ProcessInfo,
 } from './types';
-import { apiFetch, getToken, setToken, clearToken, wsUrl, formatRate } from './api';
+import { apiFetch, wsUrl, formatRate } from './api';
 import { OverviewView } from './components/OverviewView';
 import { AppsView } from './components/AppsView';
 import { DockerView } from './components/DockerView';
@@ -35,6 +38,7 @@ import { StorageView } from './components/StorageView';
 import { TerminalView } from './components/TerminalView';
 import { ScreenStreamView } from './components/ScreenStreamView';
 import { SettingsAuditView } from './components/SettingsAuditView';
+import { UsersView } from './components/UsersView';
 import { FloatingUploadTray, useUploadManager } from './components/UploadManager';
 
 type TabKey =
@@ -47,7 +51,8 @@ type TabKey =
   | 'storage'
   | 'terminal'
   | 'screen'
-  | 'settings';
+  | 'settings'
+  | 'users';
 
 const TAB_TO_PATH: Record<TabKey, string> = {
   overview: '/',
@@ -60,6 +65,7 @@ const TAB_TO_PATH: Record<TabKey, string> = {
   terminal: '/terminal',
   screen: '/screen',
   settings: '/settings',
+  users: '/users',
 };
 
 function getTabFromLocation(): TabKey {
@@ -71,8 +77,16 @@ function getTabFromLocation(): TabKey {
 
 export function App() {
   const { activeSummary: uploadSummary } = useUploadManager();
-  const [authed, setAuthed] = useState<boolean>(!!getToken());
+  const [authChecking, setAuthChecking] = useState<boolean>(true);
+  const [authed, setAuthed] = useState<boolean>(false);
+  const [isDefaultPass, setIsDefaultPass] = useState<boolean>(false);
   const [username, setUsername] = useState('admin');
+  const [userRole, setUserRole] = useState<string>('admin');
+  const [userPerms, setUserPerms] = useState<string[]>([]);
+  const hasPerm = useCallback(
+    (perm: string) => userRole === 'admin' || userPerms.includes(perm),
+    [userRole, userPerms]
+  );
   const [loginUser, setLoginUser] = useState('admin');
   const [loginPass, setLoginPass] = useState('');
   const [loginErr, setLoginErr] = useState('');
@@ -82,10 +96,12 @@ export function App() {
   const initialTab = getTabFromLocation();
   const [activeTab, setActiveTab] = useState<TabKey>(initialTab);
   const [visitedTabs, setVisitedTabs] = useState<Set<TabKey>>(() => new Set<TabKey>([initialTab]));
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [wsLive, setWsLive] = useState(false);
 
   const navigateTab = useCallback((tab: TabKey, replaceHistory = false) => {
     setActiveTab(tab);
+    setMobileMenuOpen(false);
     setVisitedTabs((prev) => {
       if (prev.has(tab)) return prev;
       const next = new Set(prev);
@@ -149,7 +165,32 @@ export function App() {
   // Cross-tab context (jump directly to Terminal or File Browser at a specific project directory)
   const [terminalCwd, setTerminalCwd] = useState('/home/tdat/src');
   const [storagePath, setStoragePath] = useState('/home/tdat/src');
-  const [screenEnabled, setScreenEnabled] = useState<boolean>(false);
+  const [screenEnabled, setScreenEnabled] = useState<boolean>(() => {
+    try {
+      const raw = localStorage.getItem('nexusops_screen_prefs_v1');
+      return raw ? !!JSON.parse(raw).enabled : false;
+    } catch {
+      return false;
+    }
+  });
+
+  // Verify HttpOnly session cookie on initial page load
+  useEffect(() => {
+    apiFetch<{ username: string; role?: string; permissions?: string[]; isDefaultPassword?: boolean }>('/api/auth/me')
+      .then((r) => {
+        setUsername(r.username);
+        setUserRole(r.role || 'custom');
+        setUserPerms(r.permissions || []);
+        setIsDefaultPass(!!r.isDefaultPassword);
+        setAuthed(true);
+      })
+      .catch(() => {
+        setAuthed(false);
+      })
+      .finally(() => {
+        setAuthChecking(false);
+      });
+  }, []);
 
   useEffect(() => {
     const onUnauth = () => setAuthed(false);
@@ -158,7 +199,6 @@ export function App() {
   }, []);
 
   const loadOverview = useCallback(async () => {
-    if (!getToken()) return;
     try {
       const res = await apiFetch('/api/system/overview');
       setSnapshot(res.snapshot);
@@ -179,19 +219,13 @@ export function App() {
   useEffect(() => {
     if (!authed) return;
     loadOverview();
-    apiFetch<{ username: string }>('/api/auth/me')
-      .then((r) => setUsername(r.username))
-      .catch(() => {});
-    apiFetch<{ enabled: boolean }>('/api/screen/status')
-      .then((r) => setScreenEnabled(!!r.enabled))
-      .catch(() => {});
 
     let ws: WebSocket | null = null;
     let reconnectTimer: number | undefined;
     let disposed = false;
 
     const connect = () => {
-      if (disposed || !getToken()) return;
+      if (disposed) return;
       ws = new WebSocket(wsUrl('/api/ws/metrics'));
       ws.onopen = () => setWsLive(true);
       ws.onmessage = (ev) => {
@@ -257,12 +291,19 @@ export function App() {
     setLoginErr('');
     setLoggingIn(true);
     try {
-      const res = await apiFetch<{ token: string; username: string }>('/api/auth/login', {
+      const res = await apiFetch<{
+        username: string;
+        role?: string;
+        permissions?: string[];
+        isDefaultPassword?: boolean;
+      }>('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({ username: loginUser, password: loginPass }),
       });
-      setToken(res.token);
       setUsername(res.username);
+      setUserRole(res.role || 'custom');
+      setUserPerms(res.permissions || []);
+      setIsDefaultPass(!!res.isDefaultPassword);
       setLoginPass('');
       setLockoutSec(0);
       setAuthed(true);
@@ -276,11 +317,21 @@ export function App() {
     }
   };
 
-  const handleLogout = () => {
-    clearToken();
+  const handleLogout = async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {}
     setLoginPass('');
     setAuthed(false);
   };
+
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center">
+        <div className="w-8 h-8 rounded-full border-2 border-cyan-400 border-t-transparent animate-spin" />
+      </div>
+    );
+  }
 
   if (!authed) {
     return (
@@ -353,13 +404,13 @@ export function App() {
     );
   }
 
-  const navItems: { id: TabKey; label: string; icon: React.ReactNode; badge?: string | number }[] = [
-    { id: 'overview', label: 'Tổng quan Server', icon: <LayoutDashboard className="w-4 h-4" /> },
-    { id: 'apps', label: 'Hệ sinh thái Ứng dụng', icon: <Layers className="w-4 h-4" />, badge: apps.length || undefined },
-    { id: 'docker', label: 'Docker Containers', icon: <Box className="w-4 h-4" />, badge: dockerStatus?.available ? dockerStatus.running : undefined },
-    { id: 'ports', label: 'Ports & Sockets', icon: <Radio className="w-4 h-4" />, badge: portSummary?.listeningTcp },
-    { id: 'tunnels', label: 'Cloudflare & Gateways', icon: <Globe className="w-4 h-4" />, badge: tunnelsTotal || undefined },
-    { id: 'processes', label: 'Tiến trình & Systemd', icon: <Activity className="w-4 h-4" /> },
+  const allNavItems: { id: TabKey; label: string; icon: React.ReactNode; badge?: string | number; perm?: string }[] = [
+    { id: 'overview', label: 'Tổng quan Server', icon: <LayoutDashboard className="w-4 h-4" />, perm: 'overview.view' },
+    { id: 'apps', label: 'Hệ sinh thái Ứng dụng', icon: <Layers className="w-4 h-4" />, badge: apps.length || undefined, perm: 'apps.view' },
+    { id: 'docker', label: 'Docker Containers', icon: <Box className="w-4 h-4" />, badge: dockerStatus?.available ? dockerStatus.running : undefined, perm: 'docker.view' },
+    { id: 'ports', label: 'Ports & Sockets', icon: <Radio className="w-4 h-4" />, badge: portSummary?.listeningTcp, perm: 'ports.view' },
+    { id: 'tunnels', label: 'Cloudflare & Gateways', icon: <Globe className="w-4 h-4" />, badge: tunnelsTotal || undefined, perm: 'tunnels.view' },
+    { id: 'processes', label: 'Tiến trình & Systemd', icon: <Activity className="w-4 h-4" />, perm: 'processes.view' },
     {
       id: 'storage',
       label: 'Dung lượng & Tệp / Ảnh',
@@ -370,21 +421,158 @@ export function App() {
           : uploadSummary.pausedCount > 0
             ? `⏸${uploadSummary.overallPercent}%`
             : undefined,
+      perm: 'storage.view',
     },
-    { id: 'terminal', label: 'Web Terminal (PTY)', icon: <Terminal className="w-4 h-4" /> },
+    { id: 'terminal', label: 'Web Terminal (PTY)', icon: <Terminal className="w-4 h-4" />, perm: 'terminal.access' },
     {
       id: 'screen',
       label: 'Stream Màn Hình',
       icon: <Monitor className="w-4 h-4" />,
       badge: screenEnabled ? 'ON' : 'OFF',
+      perm: 'screen.view',
     },
     { id: 'settings', label: 'Bảo mật & Audit Log', icon: <Shield className="w-4 h-4" /> },
+    { id: 'users', label: 'Quản lý Tài khoản', icon: <Users className="w-4 h-4" />, perm: 'users.manage' },
   ];
+
+  const navItems = allNavItems.filter((item) => !item.perm || hasPerm(item.perm));
+
+  const activeNavItem = navItems.find((n) => n.id === activeTab);
 
   return (
     <div className="h-screen overflow-hidden bg-slate-950 text-slate-100 flex flex-col md:flex-row">
-      {/* Sidebar */}
-      <aside className="w-full md:w-64 md:h-full bg-slate-900/90 border-b md:border-b-0 md:border-r border-slate-800/90 flex flex-col justify-between shrink-0 overflow-hidden">
+      {/* Mobile Slim Top Header with Right Hamburger (☰) Button */}
+      <header className="md:hidden shrink-0 h-12 px-3 bg-slate-900/95 border-b border-slate-800/90 flex items-center justify-between gap-2 z-30">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-cyan-400 to-indigo-500 flex items-center justify-center shadow-md shadow-cyan-500/20 shrink-0">
+            <Server className="w-4 h-4 text-slate-950" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-xs font-bold text-white leading-tight truncate">
+              {activeNavItem?.label || 'NexusOps'}
+            </div>
+            <div className="text-[10px] text-slate-400 font-mono truncate">
+              {snapshot?.hostname || 'tdat-server'}
+            </div>
+          </div>
+        </div>
+
+        <button
+          onClick={() => setMobileMenuOpen(true)}
+          className="relative p-2 rounded-xl bg-slate-800/90 hover:bg-slate-800 text-slate-100 border border-slate-700 cursor-pointer shrink-0"
+          aria-label="Mở menu điều hướng"
+        >
+          <Menu className="w-5 h-5" />
+          {(uploadSummary.activeCount > 0 || screenEnabled) && (
+            <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-cyan-400 ring-2 ring-slate-900" />
+          )}
+        </button>
+      </header>
+
+      {/* Mobile Slide-Over Menu Drawer */}
+      {mobileMenuOpen && (
+        <div
+          onClick={() => setMobileMenuOpen(false)}
+          className="md:hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex justify-end"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-72 max-w-[84vw] h-full bg-slate-900 border-l border-slate-800 flex flex-col justify-between shadow-2xl"
+          >
+            <div className="flex flex-col min-h-0 flex-1">
+              <div className="p-3.5 border-b border-slate-800 flex items-center justify-between shrink-0">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-cyan-400 to-indigo-500 flex items-center justify-center">
+                    <Server className="w-4 h-4 text-slate-950" />
+                  </div>
+                  <div>
+                    <div className="text-sm font-bold text-white leading-tight">NexusOps</div>
+                    <div className="text-[11px] text-slate-400 font-mono truncate max-w-[140px]">
+                      {snapshot?.hostname || 'tdat-server'}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setMobileMenuOpen(false)}
+                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <nav className="p-2.5 space-y-1 flex-1 overflow-y-auto">
+                {navItems.map((item) => {
+                  const active = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      onClick={() => navigateTab(item.id)}
+                      className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium transition cursor-pointer ${
+                        active
+                          ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
+                          : 'text-slate-300 hover:text-white hover:bg-slate-800/60 border border-transparent'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        {item.icon}
+                        <span>{item.label}</span>
+                      </div>
+                      {item.badge !== undefined && (
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-slate-800 text-slate-300">
+                          {item.badge}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
+            </div>
+
+            <div className="p-3.5 border-t border-slate-800 space-y-3 shrink-0">
+              {snapshot && (
+                <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-2.5 grid grid-cols-3 gap-2 text-[11px] font-mono text-center">
+                  <div>
+                    <div className="text-slate-500 text-[10px]">CPU</div>
+                    <div className="text-cyan-400 font-bold">{snapshot.cpuPercent}%</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 text-[10px]">RAM</div>
+                    <div className="text-emerald-400 font-bold">{snapshot.memPercent}%</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 text-[10px]">Net</div>
+                    <div className="text-sky-400 truncate">↓{formatRate(snapshot.totalNetRxSec)}</div>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between text-xs px-1">
+                <div className="flex items-center gap-1.5">
+                  {wsLive ? (
+                    <Wifi className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : (
+                    <WifiOff className="w-3.5 h-3.5 text-amber-400" />
+                  )}
+                  <span className="text-slate-300">{username}</span>
+                </div>
+                <button
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    handleLogout();
+                  }}
+                  className="flex items-center gap-1 text-rose-400 hover:text-rose-300 font-medium cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Thoát</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Desktop Left Sidebar */}
+      <aside className="hidden md:flex md:w-64 md:h-full bg-slate-900/90 md:border-r border-slate-800/90 flex-col justify-between shrink-0 overflow-hidden">
         <div className="flex flex-col min-h-0 flex-1">
           <div className="p-4 border-b border-slate-800/90 flex items-center justify-between shrink-0">
             <div className="flex items-center gap-2.5">
@@ -546,10 +734,11 @@ export function App() {
           </div>
         )}
 
-        {visitedTabs.has('screen') && (
+        {visitedTabs.has('screen') && hasPerm('screen.view') && (
           <div className={activeTab === 'screen' ? 'h-full min-h-0 flex flex-col' : 'hidden'}>
             <ScreenStreamView
               isActive={activeTab === 'screen'}
+              canControl={hasPerm('screen.control')}
               onStreamStateChange={setScreenEnabled}
             />
           </div>
@@ -557,7 +746,21 @@ export function App() {
 
         {visitedTabs.has('settings') && (
           <div className={activeTab === 'settings' ? 'block' : 'hidden'}>
-            <SettingsAuditView currentUsername={username} />
+            <SettingsAuditView
+              currentUsername={username}
+              isDefaultPassword={isDefaultPass}
+              onPasswordUpdated={(u, isDef) => {
+                setUsername(u);
+                setIsDefaultPass(isDef);
+              }}
+              onLoggedOutAll={() => setAuthed(false)}
+            />
+          </div>
+        )}
+
+        {visitedTabs.has('users') && hasPerm('users.manage') && (
+          <div className={activeTab === 'users' ? 'block' : 'hidden'}>
+            <UsersView currentUsername={username} />
           </div>
         )}
       </main>
