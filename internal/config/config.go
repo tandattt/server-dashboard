@@ -2,6 +2,7 @@ package config
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -109,7 +110,9 @@ func saveSettings(path string, ps PersistedSettings) {
 func (c *Config) CheckCredentials(user, pass string) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return user == c.Username && pass == c.Password
+	userOK := subtle.ConstantTimeCompare([]byte(user), []byte(c.Username)) == 1
+	passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(c.Password)) == 1
+	return userOK && passOK
 }
 
 func (c *Config) UpdatePassword(newUser, newPass string) error {

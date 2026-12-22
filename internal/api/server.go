@@ -2,7 +2,10 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -26,16 +29,17 @@ import (
 )
 
 type Server struct {
-	cfg       *config.Config
-	authMgr   *auth.Manager
-	auditLog  *audit.Logger
-	collector *system.Collector
-	dockerCli *docker.Client
-	appsMgr   *apps.Manager
-	procMgr   *processes.Manager
-	storageEx *storage.Explorer
-	snippets  *terminal.SnippetStore
-	webFS     fs.FS
+	cfg          *config.Config
+	authMgr      *auth.Manager
+	loginLimiter *auth.LoginLimiter
+	auditLog     *audit.Logger
+	collector    *system.Collector
+	dockerCli    *docker.Client
+	appsMgr      *apps.Manager
+	procMgr      *processes.Manager
+	storageEx    *storage.Explorer
+	snippets     *terminal.SnippetStore
+	webFS        fs.FS
 }
 
 func NewServer(cfg *config.Config, webFS fs.FS) *Server {
@@ -47,16 +51,17 @@ func NewServer(cfg *config.Config, webFS fs.FS) *Server {
 	_ = pm.List("", "cpu", 10)
 
 	return &Server{
-		cfg:       cfg,
-		authMgr:   auth.New(cfg),
-		auditLog:  audit.New(cfg.DataDir),
-		collector: col,
-		dockerCli: docker.NewClient(cfg.DockerSocketPath),
-		appsMgr:   apps.NewManager(cfg.SrcRoot, cfg.ContainerRoot, cfg.StorageRoot),
-		procMgr:   pm,
-		storageEx: storage.NewExplorer(cfg.AllowedRoots),
-		snippets:  terminal.NewSnippetStore(cfg.DataDir),
-		webFS:     webFS,
+		cfg:          cfg,
+		authMgr:      auth.New(cfg),
+		loginLimiter: auth.NewLoginLimiter(),
+		auditLog:     audit.New(cfg.DataDir),
+		collector:    col,
+		dockerCli:    docker.NewClient(cfg.DockerSocketPath),
+		appsMgr:      apps.NewManager(cfg.SrcRoot, cfg.ContainerRoot, cfg.StorageRoot),
+		procMgr:      pm,
+		storageEx:    storage.NewExplorer(cfg.AllowedRoots),
+		snippets:     terminal.NewSnippetStore(cfg.DataDir),
+		webFS:        webFS,
 	}
 }
 
@@ -113,6 +118,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/storage/browse", s.authMgr.Middleware(s.handleStorageBrowse))
 	mux.HandleFunc("/api/storage/preview", s.authMgr.Middleware(s.handleStoragePreview))
 	mux.HandleFunc("/api/storage/raw", s.authMgr.Middleware(s.handleStorageRaw))
+	mux.HandleFunc("/api/storage/upload", s.authMgr.Middleware(s.handleStorageUpload))
+	mux.HandleFunc("/api/storage/write", s.authMgr.Middleware(s.handleStorageWrite))
+	mux.HandleFunc("/api/storage/delete", s.authMgr.Middleware(s.handleStorageDelete))
+	mux.HandleFunc("/api/storage/mkdir", s.authMgr.Middleware(s.handleStorageMkdir))
+	mux.HandleFunc("/api/storage/rename", s.authMgr.Middleware(s.handleStorageRename))
 
 	// Audit Logs
 	mux.HandleFunc("/api/audit", s.authMgr.Middleware(s.handleAudit))
@@ -155,6 +165,23 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
+
+	clientIP, isDirectLocal := auth.ClientIP(r)
+	if allowed, retryAfter, reason := s.loginLimiter.Check(clientIP, isDirectLocal); !allowed {
+		secs := int(math.Ceil(retryAfter.Seconds()))
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		msg := fmt.Sprintf("Quá nhiều lần đăng nhập sai. Vui lòng thử lại sau %s.", auth.FormatRetryDuration(retryAfter))
+		s.auditLog.Record("auth", "login_blocked", clientIP, "blocked", reason)
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":      msg,
+			"retryAfter": secs,
+		})
+		return
+	}
+
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -164,16 +191,41 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.cfg.CheckCredentials(strings.TrimSpace(req.Username), req.Password) {
-		s.auditLog.Record("auth", "login", req.Username, "failed", "Sai tên đăng nhập hoặc mật khẩu")
-		writeErr(w, http.StatusUnauthorized, "Sai tên đăng nhập hoặc mật khẩu")
+		remaining, lockedFor := s.loginLimiter.RecordFailure(clientIP, isDirectLocal)
+		// Slow down automated password guessing
+		time.Sleep(500 * time.Millisecond)
+
+		if lockedFor > 0 {
+			secs := int(math.Ceil(lockedFor.Seconds()))
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			msg := fmt.Sprintf("Sai quá số lần quy định. Đã tạm khóa đăng nhập trong %s.", auth.FormatRetryDuration(lockedFor))
+			s.auditLog.Record("auth", "login_locked", fmt.Sprintf("%s (%s)", req.Username, clientIP), "blocked", msg)
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error":      msg,
+				"retryAfter": secs,
+			})
+			return
+		}
+
+		msg := fmt.Sprintf("Sai tên đăng nhập hoặc mật khẩu (còn %d lần thử)", remaining)
+		s.auditLog.Record("auth", "login", fmt.Sprintf("%s (%s)", req.Username, clientIP), "failed", msg)
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error":             msg,
+			"remainingAttempts": remaining,
+		})
 		return
 	}
+
+	s.loginLimiter.RecordSuccess(clientIP)
 	token, err := s.authMgr.IssueToken(req.Username, 7*24*time.Hour)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.auditLog.Record("auth", "login", req.Username, "success", "Đăng nhập thành công")
+	s.auditLog.Record("auth", "login", fmt.Sprintf("%s (%s)", req.Username, clientIP), "success", "Đăng nhập thành công")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token":    token,
 		"username": s.cfg.GetUsername(),
@@ -705,17 +757,222 @@ func (s *Server) handleStorageBrowse(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStoragePreview(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Query().Get("path")
-	content, err := s.storageEx.ReadTextPreview(p, 128*1024)
+	res, err := s.storageEx.ReadTextPreview(p, storage.MaxPreviewBytes)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"path": p, "content": content})
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleStorageRaw(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Query().Get("path")
 	s.storageEx.ServeImageOrDownload(w, r, p)
+}
+
+func (s *Server) handleStorageUpload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	destDir := strings.TrimSpace(r.URL.Query().Get("dir"))
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "Định dạng multipart không hợp lệ: "+err.Error())
+		return
+	}
+
+	var uploaded []storage.UploadFileResult
+	var errs []string
+	var totalBytes int64
+	overwrittenCount := 0
+	pendingRelPath := ""
+
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "Lỗi đọc dữ liệu tải lên: "+err.Error())
+			return
+		}
+
+		formName := part.FormName()
+		switch formName {
+		case "dir":
+			raw, _ := io.ReadAll(io.LimitReader(part, 4096))
+			if v := strings.TrimSpace(string(raw)); v != "" {
+				destDir = v
+			}
+			_ = part.Close()
+		case "path":
+			raw, _ := io.ReadAll(io.LimitReader(part, 4096))
+			pendingRelPath = strings.TrimSpace(string(raw))
+			_ = part.Close()
+		case "file", "files":
+			relPath := pendingRelPath
+			pendingRelPath = ""
+			if relPath == "" {
+				relPath = part.FileName()
+			}
+			if destDir == "" {
+				_ = part.Close()
+				writeErr(w, http.StatusBadRequest, "Thiếu thư mục đích (dir)")
+				return
+			}
+			res, saveErr := s.storageEx.SaveUploadStream(destDir, relPath, part)
+			_ = part.Close()
+			if saveErr != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", relPath, saveErr))
+				continue
+			}
+			uploaded = append(uploaded, res)
+			totalBytes += res.Size
+			if res.Overwritten {
+				overwrittenCount++
+			}
+		default:
+			_ = part.Close()
+		}
+	}
+
+	if len(uploaded) == 0 && len(errs) > 0 {
+		s.auditLog.Record("storage", "upload", destDir, "failed", strings.Join(errs, "; "))
+		writeErr(w, http.StatusBadRequest, strings.Join(errs, "; "))
+		return
+	}
+
+	detail := fmt.Sprintf("Tải lên %d tệp (ghi đè %d)", len(uploaded), overwrittenCount)
+	s.auditLog.Record("storage", "upload", destDir, "success", detail)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"uploaded":    len(uploaded),
+		"overwritten": overwrittenCount,
+		"totalBytes":  totalBytes,
+		"files":       uploaded,
+		"errors":      errs,
+	})
+}
+
+func (s *Server) handleStorageWrite(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, storage.MaxEditWriteSize+64*1024)
+	var req struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Dữ liệu không hợp lệ hoặc vượt quá giới hạn dung lượng")
+		return
+	}
+	entry, err := s.storageEx.WriteTextFile(req.Path, req.Content)
+	if err != nil {
+		s.auditLog.Record("storage", "write_file", req.Path, "failed", err.Error())
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.auditLog.Record("storage", "write_file", entry.Path, "success", fmt.Sprintf("Lưu tệp (%d bytes)", entry.Size))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "entry": entry})
+}
+
+func (s *Server) handleStorageDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	var paths []string
+	if r.Method == http.MethodDelete {
+		if p := strings.TrimSpace(r.URL.Query().Get("path")); p != "" {
+			paths = append(paths, p)
+		}
+	} else {
+		var req struct {
+			Path  string   `json:"path"`
+			Paths []string `json:"paths"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "Invalid JSON")
+			return
+		}
+		if req.Path != "" {
+			paths = append(paths, req.Path)
+		}
+		paths = append(paths, req.Paths...)
+	}
+	if len(paths) == 0 {
+		writeErr(w, http.StatusBadRequest, "Chưa chọn tệp hoặc thư mục cần xóa")
+		return
+	}
+
+	deleted := 0
+	var errs []string
+	for _, p := range paths {
+		if err := s.storageEx.DeletePath(p); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", p, err))
+			s.auditLog.Record("storage", "delete", p, "failed", err.Error())
+			continue
+		}
+		deleted++
+		s.auditLog.Record("storage", "delete", p, "success", "Đã xóa tệp/thư mục")
+	}
+
+	if deleted == 0 && len(errs) > 0 {
+		writeErr(w, http.StatusBadRequest, strings.Join(errs, "; "))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"deleted": deleted,
+		"errors":  errs,
+	})
+}
+
+func (s *Server) handleStorageMkdir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	var req struct {
+		Dir  string `json:"dir"`
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	entry, err := s.storageEx.CreateDir(req.Dir, req.Name)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.auditLog.Record("storage", "mkdir", entry.Path, "success", "Tạo thư mục mới")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "entry": entry})
+}
+
+func (s *Server) handleStorageRename(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	var req struct {
+		Path    string `json:"path"`
+		NewName string `json:"newName"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	entry, err := s.storageEx.RenamePath(req.Path, req.NewName)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.auditLog.Record("storage", "rename", req.Path, "success", "→ "+entry.Name)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "entry": entry})
 }
 
 func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -9,7 +10,13 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
+)
+
+const (
+	MaxPreviewBytes  = 1 * 1024 * 1024 // 1 MB full preview & edit limit
+	MaxEditWriteSize = 5 * 1024 * 1024 // 5 MB max write payload
 )
 
 type RootSummary struct {
@@ -36,6 +43,20 @@ type BrowseResponse struct {
 	ParentPath  string      `json:"parentPath,omitempty"`
 	AllowedRoot string      `json:"allowedRoot"`
 	Entries     []FileEntry `json:"entries"`
+}
+
+type TextPreviewResult struct {
+	Path      string `json:"path"`
+	Content   string `json:"content"`
+	Truncated bool   `json:"truncated"`
+	TotalSize int64  `json:"totalSize"`
+}
+
+type UploadFileResult struct {
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	Size        int64  `json:"size"`
+	Overwritten bool   `json:"overwritten"`
 }
 
 type Explorer struct {
@@ -101,24 +122,90 @@ func quickDirStats(root string, limit int) (int64, int) {
 	return total, files
 }
 
+func (e *Explorer) resolvedRoots() []string {
+	out := make([]string, len(e.allowedRoots))
+	for i, root := range e.allowedRoots {
+		if r, err := filepath.EvalSymlinks(root); err == nil {
+			out[i] = r
+		} else {
+			out[i] = root
+		}
+	}
+	return out
+}
+
+// validatePath resolves symlinks (walking up to the deepest existing ancestor if target
+// doesn't exist yet) and verifies the resulting path is inside an allowed root.
 func (e *Explorer) validatePath(target string) (string, string, error) {
 	if target == "" {
 		target = e.allowedRoots[0]
 	}
 	clean := filepath.Clean(target)
-	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
-		clean = resolved
+	if !filepath.IsAbs(clean) {
+		return "", "", errors.New("đường dẫn phải là đường dẫn tuyệt đối")
 	}
-	for _, root := range e.allowedRoots {
-		rootResolved := root
-		if r, err := filepath.EvalSymlinks(root); err == nil {
-			rootResolved = r
-		}
-		if clean == rootResolved || strings.HasPrefix(clean, rootResolved+string(os.PathSeparator)) {
-			return clean, rootResolved, nil
+
+	resolved, err := resolvePathWithNonExistentTail(clean)
+	if err != nil {
+		return "", "", err
+	}
+
+	for _, rootResolved := range e.resolvedRoots() {
+		if resolved == rootResolved || strings.HasPrefix(resolved, rootResolved+string(os.PathSeparator)) {
+			return resolved, rootResolved, nil
 		}
 	}
 	return "", "", errors.New("đường dẫn nằm ngoài phạm vi quản trị được phép")
+}
+
+func resolvePathWithNonExistentTail(clean string) (string, error) {
+	if r, err := filepath.EvalSymlinks(clean); err == nil {
+		return r, nil
+	}
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{r}, tail...)
+			return filepath.Join(parts...), nil
+		}
+	}
+	return clean, nil
+}
+
+func (e *Explorer) isProtectedRoot(clean string) bool {
+	for _, root := range e.resolvedRoots() {
+		if clean == root {
+			return true
+		}
+		// Prevent deleting an ancestor of any allowed root
+		if strings.HasPrefix(root, clean+string(os.PathSeparator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildFileEntry(fullPath string, info os.FileInfo) FileEntry {
+	name := info.Name()
+	ext := strings.ToLower(filepath.Ext(name))
+	isDir := info.IsDir()
+	return FileEntry{
+		Name:      name,
+		Path:      fullPath,
+		IsDir:     isDir,
+		Size:      info.Size(),
+		ModTime:   info.ModTime(),
+		IsImage:   !isDir && isImageExt(ext),
+		IsText:    !isDir && isTextFile(name, ext),
+		Extension: ext,
+	}
 }
 
 func (e *Explorer) Browse(dirPath string) (*BrowseResponse, error) {
@@ -137,18 +224,7 @@ func (e *Explorer) Browse(dirPath string) (*BrowseResponse, error) {
 		if err != nil {
 			continue
 		}
-		ext := strings.ToLower(filepath.Ext(entry.Name()))
-		isDir := entry.IsDir()
-		list = append(list, FileEntry{
-			Name:      entry.Name(),
-			Path:      filepath.Join(clean, entry.Name()),
-			IsDir:     isDir,
-			Size:      info.Size(),
-			ModTime:   info.ModTime(),
-			IsImage:   !isDir && isImageExt(ext),
-			IsText:    !isDir && isTextFile(entry.Name(), ext),
-			Extension: ext,
-		})
+		list = append(list, buildFileEntry(filepath.Join(clean, entry.Name()), info))
 	}
 
 	sort.Slice(list, func(i, j int) bool {
@@ -180,36 +256,349 @@ func (e *Explorer) Browse(dirPath string) (*BrowseResponse, error) {
 	}, nil
 }
 
-func (e *Explorer) ReadTextPreview(filePath string, maxBytes int64) (string, error) {
+func (e *Explorer) ReadTextPreview(filePath string, maxBytes int64) (TextPreviewResult, error) {
 	clean, _, err := e.validatePath(filePath)
 	if err != nil {
-		return "", err
+		return TextPreviewResult{}, err
 	}
 	st, err := os.Stat(clean)
 	if err != nil {
-		return "", err
+		return TextPreviewResult{}, err
 	}
 	if st.IsDir() {
-		return "", errors.New("đây là thư mục, không phải tệp văn bản")
+		return TextPreviewResult{}, errors.New("đây là thư mục, không phải tệp văn bản")
 	}
-	if maxBytes <= 0 || maxBytes > 256*1024 {
-		maxBytes = 128 * 1024
+	if maxBytes <= 0 || maxBytes > MaxPreviewBytes {
+		maxBytes = MaxPreviewBytes
 	}
 	f, err := os.Open(clean)
 	if err != nil {
-		return "", err
+		return TextPreviewResult{}, err
 	}
 	defer f.Close()
 
-	// If file is larger than maxBytes (e.g. log file), read the tail
+	truncated := false
+	// If file is larger than maxBytes (e.g. huge log file), read the tail
 	if st.Size() > maxBytes {
+		truncated = true
 		_, _ = f.Seek(st.Size()-maxBytes, io.SeekStart)
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxBytes))
 	if err != nil {
-		return "", err
+		return TextPreviewResult{}, err
 	}
-	return string(raw), nil
+	return TextPreviewResult{
+		Path:      clean,
+		Content:   string(raw),
+		Truncated: truncated,
+		TotalSize: st.Size(),
+	}, nil
+}
+
+// WriteTextFile writes or creates a text file safely inside an allowed root.
+func (e *Explorer) WriteTextFile(filePath, content string) (FileEntry, error) {
+	if int64(len(content)) > MaxEditWriteSize {
+		return FileEntry{}, fmt.Errorf("nội dung vượt quá giới hạn chỉnh sửa trực tiếp (%d MB)", MaxEditWriteSize/(1024*1024))
+	}
+	clean, _, err := e.validatePath(filePath)
+	if err != nil {
+		return FileEntry{}, err
+	}
+
+	mode := os.FileMode(0644)
+	var origUID, origGID int
+	hasOrigOwner := false
+
+	if st, err := os.Stat(clean); err == nil {
+		if st.IsDir() {
+			return FileEntry{}, errors.New("không thể ghi nội dung lên một thư mục")
+		}
+		mode = st.Mode().Perm()
+		if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+			origUID = int(sys.Uid)
+			origGID = int(sys.Gid)
+			hasOrigOwner = true
+		}
+	}
+
+	dir := filepath.Dir(clean)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return FileEntry{}, err
+	}
+	if !hasOrigOwner {
+		origUID, origGID, hasOrigOwner = dirOwner(dir)
+	}
+
+	if err := atomicWriteStream(dir, clean, strings.NewReader(content), mode, hasOrigOwner, origUID, origGID); err != nil {
+		return FileEntry{}, err
+	}
+
+	info, err := os.Stat(clean)
+	if err != nil {
+		return FileEntry{}, err
+	}
+	return buildFileEntry(clean, info), nil
+}
+
+// SaveUploadStream streams an uploaded file into destDir/relPath, automatically
+// creating intermediate subdirectories and overwriting existing files if duplicate.
+func (e *Explorer) SaveUploadStream(destDir, relPath string, src io.Reader) (UploadFileResult, error) {
+	cleanDir, _, err := e.validatePath(destDir)
+	if err != nil {
+		return UploadFileResult{}, err
+	}
+	dirInfo, err := os.Stat(cleanDir)
+	if err != nil || !dirInfo.IsDir() {
+		return UploadFileResult{}, errors.New("thư mục đích không tồn tại")
+	}
+
+	sanitizedRel, err := sanitizeRelPath(relPath)
+	if err != nil {
+		return UploadFileResult{}, err
+	}
+
+	targetPath := filepath.Join(cleanDir, sanitizedRel)
+	cleanTarget, _, err := e.validatePath(targetPath)
+	if err != nil {
+		return UploadFileResult{}, err
+	}
+
+	// Ensure cleanTarget is strictly inside cleanDir
+	if !strings.HasPrefix(cleanTarget, cleanDir+string(os.PathSeparator)) {
+		return UploadFileResult{}, errors.New("đường dẫn tệp tải lên không hợp lệ")
+	}
+
+	mode := os.FileMode(0644)
+	overwritten := false
+	var ownerUID, ownerGID int
+	hasOwner := false
+
+	if st, err := os.Stat(cleanTarget); err == nil {
+		if st.IsDir() {
+			return UploadFileResult{}, fmt.Errorf("không thể ghi đè '%s' vì trùng tên với một thư mục đang có", sanitizedRel)
+		}
+		overwritten = true
+		mode = st.Mode().Perm()
+		if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+			ownerUID = int(sys.Uid)
+			ownerGID = int(sys.Gid)
+			hasOwner = true
+		}
+	}
+
+	parentDir := filepath.Dir(cleanTarget)
+	baseUID, baseGID, hasBaseOwner := dirOwner(cleanDir)
+	if err := mkdirAllWithOwner(parentDir, 0755, hasBaseOwner, baseUID, baseGID); err != nil {
+		return UploadFileResult{}, err
+	}
+	if !hasOwner {
+		ownerUID, ownerGID, hasOwner = dirOwner(parentDir)
+	}
+
+	if err := atomicWriteStream(parentDir, cleanTarget, src, mode, hasOwner, ownerUID, ownerGID); err != nil {
+		return UploadFileResult{}, err
+	}
+
+	st, err := os.Stat(cleanTarget)
+	if err != nil {
+		return UploadFileResult{}, err
+	}
+	return UploadFileResult{
+		Name:        sanitizedRel,
+		Path:        cleanTarget,
+		Size:        st.Size(),
+		Overwritten: overwritten,
+	}, nil
+}
+
+// DeletePath removes a file or directory strictly inside an allowed root.
+func (e *Explorer) DeletePath(targetPath string) error {
+	clean, _, err := e.validatePath(targetPath)
+	if err != nil {
+		return err
+	}
+	if e.isProtectedRoot(clean) {
+		return errors.New("không được phép xóa thư mục gốc quản trị")
+	}
+	if _, err := os.Lstat(clean); err != nil {
+		return errors.New("tệp hoặc thư mục không tồn tại")
+	}
+	return os.RemoveAll(clean)
+}
+
+// CreateDir creates a new folder inside parentDir.
+func (e *Explorer) CreateDir(parentDir, name string) (FileEntry, error) {
+	cleanParent, _, err := e.validatePath(parentDir)
+	if err != nil {
+		return FileEntry{}, err
+	}
+	cleanName, err := validateSingleName(name)
+	if err != nil {
+		return FileEntry{}, err
+	}
+	target := filepath.Join(cleanParent, cleanName)
+	cleanTarget, _, err := e.validatePath(target)
+	if err != nil {
+		return FileEntry{}, err
+	}
+	if _, err := os.Lstat(cleanTarget); err == nil {
+		return FileEntry{}, errors.New("tên thư mục hoặc tệp đã tồn tại")
+	}
+	uid, gid, hasOwner := dirOwner(cleanParent)
+	if err := os.Mkdir(cleanTarget, 0755); err != nil {
+		return FileEntry{}, err
+	}
+	if os.Geteuid() == 0 && hasOwner {
+		_ = os.Chown(cleanTarget, uid, gid)
+	}
+	info, err := os.Stat(cleanTarget)
+	if err != nil {
+		return FileEntry{}, err
+	}
+	return buildFileEntry(cleanTarget, info), nil
+}
+
+// RenamePath renames a file or directory within its current parent directory.
+func (e *Explorer) RenamePath(oldPath, newName string) (FileEntry, error) {
+	cleanOld, _, err := e.validatePath(oldPath)
+	if err != nil {
+		return FileEntry{}, err
+	}
+	if e.isProtectedRoot(cleanOld) {
+		return FileEntry{}, errors.New("không được phép đổi tên thư mục gốc quản trị")
+	}
+	cleanName, err := validateSingleName(newName)
+	if err != nil {
+		return FileEntry{}, err
+	}
+	newPath := filepath.Join(filepath.Dir(cleanOld), cleanName)
+	cleanNew, _, err := e.validatePath(newPath)
+	if err != nil {
+		return FileEntry{}, err
+	}
+	if cleanOld == cleanNew {
+		info, err := os.Stat(cleanOld)
+		if err != nil {
+			return FileEntry{}, err
+		}
+		return buildFileEntry(cleanOld, info), nil
+	}
+	if _, err := os.Lstat(cleanNew); err == nil {
+		return FileEntry{}, errors.New("đã tồn tại tệp hoặc thư mục trùng tên")
+	}
+	if err := os.Rename(cleanOld, cleanNew); err != nil {
+		return FileEntry{}, err
+	}
+	info, err := os.Stat(cleanNew)
+	if err != nil {
+		return FileEntry{}, err
+	}
+	return buildFileEntry(cleanNew, info), nil
+}
+
+func sanitizeRelPath(rel string) (string, error) {
+	rel = strings.ReplaceAll(strings.TrimSpace(rel), "\\", "/")
+	rel = strings.TrimLeft(rel, "/")
+	if rel == "" {
+		return "", errors.New("tên tệp tải lên trống")
+	}
+	parts := strings.Split(rel, "/")
+	var cleanParts []string
+	for _, p := range parts {
+		if p == "" || p == "." {
+			continue
+		}
+		if p == ".." || strings.ContainsRune(p, 0) {
+			return "", errors.New("tên tệp chứa ký tự hoặc đường dẫn không hợp lệ")
+		}
+		cleanParts = append(cleanParts, p)
+	}
+	if len(cleanParts) == 0 {
+		return "", errors.New("tên tệp tải lên không hợp lệ")
+	}
+	return filepath.Join(cleanParts...), nil
+}
+
+func validateSingleName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." {
+		return "", errors.New("tên không hợp lệ")
+	}
+	if strings.ContainsAny(name, "/\\") || strings.ContainsRune(name, 0) {
+		return "", errors.New("tên không được chứa dấu / hoặc \\")
+	}
+	return name, nil
+}
+
+func dirOwner(dir string) (int, int, bool) {
+	if st, err := os.Stat(dir); err == nil {
+		if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+			return int(sys.Uid), int(sys.Gid), true
+		}
+	}
+	return 0, 0, false
+}
+
+func mkdirAllWithOwner(dir string, perm os.FileMode, hasOwner bool, uid, gid int) error {
+	if _, err := os.Stat(dir); err == nil {
+		return nil
+	}
+	// Collect missing dirs from leaf up
+	var missing []string
+	cur := dir
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			break
+		}
+		missing = append(missing, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if err := os.MkdirAll(dir, perm); err != nil {
+		return err
+	}
+	if os.Geteuid() == 0 && hasOwner {
+		for _, m := range missing {
+			_ = os.Chown(m, uid, gid)
+		}
+	}
+	return nil
+}
+
+func atomicWriteStream(dir, finalPath string, src io.Reader, mode os.FileMode, hasOwner bool, uid, gid int) error {
+	tmp, err := os.CreateTemp(dir, ".nexus-upload-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	success := false
+	defer func() {
+		if !success {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := io.Copy(tmp, src); err != nil {
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		return err
+	}
+	if os.Geteuid() == 0 && hasOwner {
+		_ = tmp.Chown(uid, gid)
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return err
+	}
+	success = true
+	return nil
 }
 
 func (e *Explorer) ServeImageOrDownload(w http.ResponseWriter, r *http.Request, filePath string) {
@@ -232,7 +621,7 @@ func (e *Explorer) ServeImageOrDownload(w http.ResponseWriter, r *http.Request, 
 
 func isImageExt(ext string) bool {
 	switch ext {
-	case ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".bmp":
+	case ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".bmp", ".ico":
 		return true
 	}
 	return false
@@ -240,12 +629,24 @@ func isImageExt(ext string) bool {
 
 func isTextFile(name, ext string) bool {
 	lower := strings.ToLower(name)
-	if strings.HasPrefix(lower, "dockerfile") || strings.HasPrefix(lower, ".env") || strings.HasPrefix(lower, ".git") || lower == "makefile" || lower == "default" || lower == "app" {
+	if strings.HasPrefix(lower, "dockerfile") ||
+		strings.HasPrefix(lower, ".env") ||
+		strings.HasPrefix(lower, ".git") ||
+		strings.HasPrefix(lower, ".docker") ||
+		lower == "makefile" ||
+		lower == "caddyfile" ||
+		lower == "default" ||
+		lower == "app" ||
+		lower == "readme" ||
+		lower == "license" {
 		return true
 	}
 	switch ext {
 	case ".yml", ".yaml", ".json", ".toml", ".conf", ".cfg", ".ini", ".log", ".txt", ".md",
-		".py", ".go", ".ts", ".tsx", ".js", ".mjs", ".cs", ".csproj", ".html", ".css", ".sh", ".sql", ".service", ".xml":
+		".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".cs", ".csproj", ".sln",
+		".html", ".htm", ".css", ".scss", ".sh", ".bash", ".zsh", ".sql", ".service", ".xml",
+		".csv", ".tsv", ".env", ".example", ".sample", ".properties", ".php", ".java", ".rs",
+		".c", ".cpp", ".h", ".hpp", ".vue", ".svelte", ".bat", ".ps1", ".mod", ".sum":
 		return true
 	}
 	return false

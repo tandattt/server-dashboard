@@ -39,8 +39,16 @@ export async function apiFetch<T = any>(path: string, options: RequestInit = {})
   }
 
   if (!res.ok) {
-    const err = new Error(data?.error || `HTTP ${res.status}`) as Error & { output?: string };
+    const err = new Error(data?.error || `HTTP ${res.status}`) as Error & {
+      output?: string;
+      status?: number;
+      retryAfter?: number;
+    };
     err.output = data?.output;
+    err.status = res.status;
+    if (typeof data?.retryAfter === 'number') {
+      err.retryAfter = data.retryAfter;
+    }
     throw err;
   }
   return data as T;

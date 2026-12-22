@@ -51,6 +51,8 @@ export function App() {
   const [loginUser, setLoginUser] = useState('admin');
   const [loginPass, setLoginPass] = useState('');
   const [loginErr, setLoginErr] = useState('');
+  const [loggingIn, setLoggingIn] = useState(false);
+  const [lockoutSec, setLockoutSec] = useState(0);
 
   const [activeTab, setActiveTab] = useState<TabKey>('overview');
   const [wsLive, setWsLive] = useState(false);
@@ -159,9 +161,19 @@ export function App() {
     };
   }, [authed, loadOverview]);
 
+  useEffect(() => {
+    if (lockoutSec <= 0) return;
+    const t = window.setInterval(() => {
+      setLockoutSec((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, [lockoutSec]);
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loggingIn || lockoutSec > 0) return;
     setLoginErr('');
+    setLoggingIn(true);
     try {
       const res = await apiFetch<{ token: string; username: string }>('/api/auth/login', {
         method: 'POST',
@@ -169,14 +181,22 @@ export function App() {
       });
       setToken(res.token);
       setUsername(res.username);
+      setLoginPass('');
+      setLockoutSec(0);
       setAuthed(true);
     } catch (err: any) {
+      if (typeof err?.retryAfter === 'number' && err.retryAfter > 0) {
+        setLockoutSec(err.retryAfter);
+      }
       setLoginErr(err.message || 'Đăng nhập thất bại');
+    } finally {
+      setLoggingIn(false);
     }
   };
 
   const handleLogout = () => {
     clearToken();
+    setLoginPass('');
     setAuthed(false);
   };
 
@@ -200,7 +220,10 @@ export function App() {
               <input
                 value={loginUser}
                 onChange={(e) => setLoginUser(e.target.value)}
-                className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-cyan-500"
+                placeholder="Nhập tài khoản"
+                autoComplete="username"
+                disabled={lockoutSec > 0}
+                className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-cyan-500 disabled:opacity-50"
                 autoFocus
               />
             </div>
@@ -210,23 +233,37 @@ export function App() {
                 type="password"
                 value={loginPass}
                 onChange={(e) => setLoginPass(e.target.value)}
-                placeholder="Mặc định lần đầu: tdat1234"
-                className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-cyan-500"
+                placeholder="Nhập mật khẩu"
+                autoComplete="current-password"
+                disabled={lockoutSec > 0}
+                className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-cyan-500 disabled:opacity-50"
               />
             </div>
 
             {loginErr && (
               <div className="px-3.5 py-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-300">
                 {loginErr}
+                {lockoutSec > 0 && (
+                  <div className="mt-1 font-mono text-amber-300">
+                    Mở khóa sau: {Math.floor(lockoutSec / 60)}:{String(lockoutSec % 60).padStart(2, '0')}
+                  </div>
+                )}
               </div>
             )}
 
             <button
               type="submit"
-              className="w-full py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-sky-500 hover:from-cyan-400 hover:to-sky-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 cursor-pointer transition"
+              disabled={loggingIn || lockoutSec > 0}
+              className="w-full py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-sky-500 hover:from-cyan-400 hover:to-sky-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold text-sm flex items-center justify-center gap-2 cursor-pointer transition"
             >
               <Lock className="w-4 h-4" />
-              <span>Đăng nhập Hệ thống</span>
+              <span>
+                {lockoutSec > 0
+                  ? `Đang tạm khóa (${Math.floor(lockoutSec / 60)}:${String(lockoutSec % 60).padStart(2, '0')})`
+                  : loggingIn
+                    ? 'Đang xác thực...'
+                    : 'Đăng nhập Hệ thống'}
+              </span>
             </button>
           </form>
         </div>
