@@ -192,10 +192,11 @@ const SYSTEM_MACROS: MacroButton[] = [
 ];
 
 interface Props {
+  isActive?: boolean;
   onStreamStateChange?: (enabled: boolean) => void;
 }
 
-export const ScreenStreamView: React.FC<Props> = ({ onStreamStateChange }) => {
+export const ScreenStreamView: React.FC<Props> = ({ isActive = true, onStreamStateChange }) => {
   const { toast } = useFeedback();
   const initialPrefs = useRef<SavedScreenPrefs>(loadSavedPrefs()).current;
 
@@ -326,19 +327,40 @@ export const ScreenStreamView: React.FC<Props> = ({ onStreamStateChange }) => {
     }
   };
 
+  // Keep WS alive for 5s grace when switching away so quick tab hops are 0ms instant,
+  // then sleep cleanly (0% CPU) if user stays on other tabs!
+  const [wsWanted, setWsWanted] = useState<boolean>(isActive);
+  useEffect(() => {
+    if (isActive) {
+      setWsWanted(true);
+      return;
+    }
+    sendWS({ type: 'release_all' });
+    const t = window.setTimeout(() => {
+      setWsWanted(false);
+    }, 5000);
+    return () => window.clearTimeout(t);
+  }, [isActive, sendWS]);
+
   // Measure viewport available width & height so <canvas> always fits 100% with zero scroll
   useEffect(() => {
     const el = viewportRef.current;
-    if (!el) return;
+    if (!el || !isActive) return;
     const updateSize = () => {
       const rect = el.getBoundingClientRect();
-      setViewportBox({ w: Math.max(0, rect.width - 8), h: Math.max(0, rect.height - 8) });
+      if (rect.width > 0 && rect.height > 0) {
+        setViewportBox({ w: Math.max(0, rect.width - 8), h: Math.max(0, rect.height - 8) });
+      }
     };
     updateSize();
+    const raf = requestAnimationFrame(updateSize);
     const ro = new ResizeObserver(updateSize);
     ro.observe(el);
-    return () => ro.disconnect();
-  }, [barCollapsed, isFullscreen, streamEnabled]);
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+  }, [barCollapsed, isFullscreen, streamEnabled, isActive]);
 
   // Draw incoming JPEG blob onto <canvas> via hardware-accelerated createImageBitmap
   const renderBlob = useCallback((blob: Blob) => {
@@ -416,9 +438,9 @@ export const ScreenStreamView: React.FC<Props> = ({ onStreamStateChange }) => {
     };
   }, [sendWS]);
 
-  // Connect WebSocket screen stream ONLY when statusLoaded && streamEnabled === true
+  // Connect WebSocket screen stream ONLY when statusLoaded && streamEnabled && wsWanted
   useEffect(() => {
-    if (!statusLoaded || !streamEnabled) {
+    if (!statusLoaded || !streamEnabled || !wsWanted) {
       wsRef.current?.close();
       wsRef.current = null;
       setConnected(false);
@@ -503,7 +525,7 @@ export const ScreenStreamView: React.FC<Props> = ({ onStreamStateChange }) => {
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [statusLoaded, streamEnabled, sessionId, renderBlob, onStreamStateChange]);
+  }, [statusLoaded, streamEnabled, wsWanted, sessionId, renderBlob, onStreamStateChange]);
 
   const applyConfig = (patch: Partial<{ fps: number; quality: number; scale: number; cursor: boolean; monitor: string }>) => {
     if (patch.fps !== undefined) {
@@ -698,12 +720,12 @@ export const ScreenStreamView: React.FC<Props> = ({ onStreamStateChange }) => {
     }
   }, []);
 
-  // Auto-hide screenshot card after 9s (paused while hovering over the card)
+  // Auto-hide screenshot card after 7s (paused while hovering over the card)
   useEffect(() => {
     if (!capturedShot || hoveringShotCard) return;
     const t = window.setTimeout(() => {
       dismissCapturedShot();
-    }, 9000);
+    }, 7000);
     return () => window.clearTimeout(t);
   }, [capturedShot, hoveringShotCard, dismissCapturedShot]);
 
@@ -755,6 +777,7 @@ export const ScreenStreamView: React.FC<Props> = ({ onStreamStateChange }) => {
       }
       const previewUrl = URL.createObjectURL(blob);
       shotUrlRef.current = previewUrl;
+      setHoveringShotCard(false);
       setCapturedShot({
         blob,
         previewUrl,
@@ -1259,7 +1282,7 @@ export const ScreenStreamView: React.FC<Props> = ({ onStreamStateChange }) => {
             </div>
 
             <div className="text-[11px] text-slate-400 leading-snug">
-              Nhấn <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono text-[10px]">Ctrl + V</kbd> để dán ảnh ngay, hoặc lưu thành tệp:
+              Nhấn <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono text-[10px]">Ctrl + V</kbd> để dán ảnh ngay, hoặc lưu thành tệp <span className="text-slate-500">(tự ẩn sau 7s)</span>:
             </div>
 
             <div className="flex items-center gap-1.5">

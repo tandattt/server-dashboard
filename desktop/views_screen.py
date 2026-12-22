@@ -332,7 +332,15 @@ class ScreenStreamTab(Gtk.Box):
         cb.set_image(self.pixbuf)
         cb.store()
         self.btn_save_file.show()
-        self.fb.toast("Đã copy ảnh vào Clipboard (Ctrl+V để dán)", "Nhấn nút '💾 Lưu vào máy...' trên thanh công cụ nếu muốn chọn nơi lưu tệp.", "success")
+        if getattr(self, "_save_hide_timer", None):
+            GLib.source_remove(self._save_hide_timer)
+        self._save_hide_timer = GLib.timeout_add(7000, self._auto_hide_save_btn)
+        self.fb.toast("Đã copy ảnh vào Clipboard (Ctrl+V để dán)", "Nhấn nút '💾 Lưu vào máy...' trong 7 giây nếu muốn chọn nơi lưu tệp.", "success")
+
+    def _auto_hide_save_btn(self):
+        self._save_hide_timer = None
+        self.btn_save_file.hide()
+        return False
 
     def save_screenshot_dialog(self):
         raw_data = getattr(self, "_captured_jpeg", None) or self.last_jpeg
