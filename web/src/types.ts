@@ -340,11 +340,79 @@ export interface BrowseResponse {
 export interface AuditEntry {
   id: number;
   timestamp: string;
+  actor?: string;
   category: string;
   action: string;
   target: string;
   status: string;
   detail: string;
+}
+
+export interface PermissionDef {
+  id: string;
+  group: string;
+  label: string;
+  description: string;
+  highRisk?: boolean;
+}
+
+export interface ResourceScopes {
+  apps?: string[];
+  folders?: string[];
+  tunnels?: string[];
+  containers?: string[];
+  services?: string[];
+}
+
+export interface ScopeOptionItem {
+  id: string;
+  label: string;
+  meta?: string;
+}
+
+export interface ScopeOptions {
+  apps: ScopeOptionItem[];
+  folders: ScopeOptionItem[];
+  tunnels: ScopeOptionItem[];
+  containers: ScopeOptionItem[];
+  services: ScopeOptionItem[];
+}
+
+export interface PermissionPreset {
+  id: string;
+  name: string;
+  description?: string;
+  role: 'admin' | 'custom';
+  permissions: string[];
+  scopes: ResourceScopes;
+  builtIn?: boolean;
+  updatedAt: number;
+}
+
+export interface UserAccountView {
+  username: string;
+  displayName: string;
+  role: 'admin' | 'custom';
+  permissions: string[];
+  scopes?: ResourceScopes;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AuthSessionInfo {
+  id: string;
+  username: string;
+  deviceType: 'mobile' | 'tablet' | 'desktop' | 'laptop' | 'native';
+  deviceName: string;
+  os: string;
+  browser: string;
+  ip: string;
+  location: string;
+  createdAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+  isCurrent: boolean;
 }
 
 export interface TerminalSnippet {

@@ -12,7 +12,7 @@ import {
   Play,
   FastForward,
 } from 'lucide-react';
-import { apiFetch, formatBytes, getToken } from '../api';
+import { apiFetch, formatBytes } from '../api';
 import { useFeedback } from './Feedback';
 
 export interface QueuedFile {
@@ -317,8 +317,6 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const xhr = new XMLHttpRequest();
       ctrl.activeXHR = xhr;
       xhr.open('POST', `/api/storage/upload?dir=${encodeURIComponent(destDir)}`);
-      const token = getToken();
-      if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
 
       xhr.upload.onprogress = (ev) => {
         if (ev.lengthComputable && !ctrl.cancelled && !ctrl.paused) {
@@ -375,8 +373,6 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         'POST',
         `/api/storage/upload/chunk?action=append&id=${encodeURIComponent(uploadId)}&offset=${offset}`
       );
-      const token = getToken();
-      if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
 
       xhr.upload.onprogress = (ev) => {

@@ -1,30 +1,21 @@
-const TOKEN_KEY = 'nexusops_token';
-
-export function getToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
-}
-
-export function setToken(token: string) {
-  localStorage.setItem(TOKEN_KEY, token);
-}
-
-export function clearToken() {
-  localStorage.removeItem(TOKEN_KEY);
-}
+// Clean up any legacy token previously stored in localStorage (now using HttpOnly; SameSite=Strict Cookie)
+try {
+  localStorage.removeItem('nexusops_token');
+} catch {}
 
 export async function apiFetch<T = any>(path: string, options: RequestInit = {}): Promise<T> {
-  const token = getToken();
   const headers: Record<string, string> = {
-    ...(options.headers as Record<string, string> || {}),
+    ...((options.headers as Record<string, string>) || {}),
   };
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
-  }
   if (options.body && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(path, {
+    ...options,
+    headers,
+    credentials: 'same-origin',
+  });
   const text = await res.text();
   let data: any = {};
   try {
@@ -34,7 +25,6 @@ export async function apiFetch<T = any>(path: string, options: RequestInit = {})
   }
 
   if (res.status === 401 && path !== '/api/auth/login') {
-    clearToken();
     window.dispatchEvent(new Event('nexus-unauthorized'));
   }
 
@@ -54,16 +44,17 @@ export async function apiFetch<T = any>(path: string, options: RequestInit = {})
   return data as T;
 }
 
+// Same-origin WebSocket URL (browser automatically attaches HttpOnly; SameSite=Strict session cookie)
 export function wsUrl(path: string, params: Record<string, string> = {}): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const token = getToken() || '';
-  const search = new URLSearchParams({ ...params, token });
-  return `${proto}//${window.location.host}${path}?${search.toString()}`;
+  const search = new URLSearchParams(params);
+  const qs = search.toString();
+  return `${proto}//${window.location.host}${path}${qs ? `?${qs}` : ''}`;
 }
 
+// Same-origin file download/preview URL (authenticated via HttpOnly session cookie, zero token in URL)
 export function rawFileUrl(filePath: string): string {
-  const token = getToken() || '';
-  const search = new URLSearchParams({ path: filePath, token });
+  const search = new URLSearchParams({ path: filePath });
   return `/api/storage/raw?${search.toString()}`;
 }
 
