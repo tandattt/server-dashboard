@@ -122,6 +122,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/storage/preview", s.authMgr.Middleware(s.handleStoragePreview))
 	mux.HandleFunc("/api/storage/raw", s.authMgr.Middleware(s.handleStorageRaw))
 	mux.HandleFunc("/api/storage/upload", s.authMgr.Middleware(s.handleStorageUpload))
+	mux.HandleFunc("/api/storage/upload/chunk", s.authMgr.Middleware(s.handleStorageUploadChunk))
 	mux.HandleFunc("/api/storage/write", s.authMgr.Middleware(s.handleStorageWrite))
 	mux.HandleFunc("/api/storage/delete", s.authMgr.Middleware(s.handleStorageDelete))
 	mux.HandleFunc("/api/storage/mkdir", s.authMgr.Middleware(s.handleStorageMkdir))
@@ -863,6 +864,72 @@ func (s *Server) handleStorageUpload(w http.ResponseWriter, r *http.Request) {
 		"files":       uploaded,
 		"errors":      errs,
 	})
+}
+
+func (s *Server) handleStorageUploadChunk(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	action := r.URL.Query().Get("action")
+	switch action {
+	case "init":
+		var req struct {
+			Dir       string `json:"dir"`
+			RelPath   string `json:"relPath"`
+			TotalSize int64  `json:"totalSize"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "Invalid JSON")
+			return
+		}
+		id, err := s.storageEx.InitChunkUpload(req.Dir, req.RelPath, req.TotalSize)
+		if err != nil {
+			s.auditLog.Record("storage", "upload_init", req.Dir+"/"+req.RelPath, "failed", err.Error())
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uploadId": id})
+
+	case "append":
+		id := r.URL.Query().Get("id")
+		offset, err := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
+		if err != nil || id == "" {
+			writeErr(w, http.StatusBadRequest, "Thiếu id hoặc offset")
+			return
+		}
+		written, err := s.storageEx.AppendChunkUpload(id, offset, r.Body)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "written": written})
+
+	case "complete":
+		id := r.URL.Query().Get("id")
+		if id == "" {
+			writeErr(w, http.StatusBadRequest, "Thiếu uploadId")
+			return
+		}
+		res, err := s.storageEx.CompleteChunkUpload(id)
+		if err != nil {
+			s.auditLog.Record("storage", "upload_chunk", id, "failed", err.Error())
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.auditLog.Record("storage", "upload_chunk", res.Path, "success", fmt.Sprintf("Tải lên tệp lớn (%d bytes)", res.Size))
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file": res})
+
+	case "abort":
+		id := r.URL.Query().Get("id")
+		if id != "" {
+			s.storageEx.AbortChunkUpload(id)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+
+	default:
+		writeErr(w, http.StatusBadRequest, "Action không hợp lệ")
+	}
 }
 
 func (s *Server) handleStorageWrite(w http.ResponseWriter, r *http.Request) {

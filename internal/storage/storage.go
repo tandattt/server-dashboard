@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -61,6 +62,8 @@ type UploadFileResult struct {
 
 type Explorer struct {
 	allowedRoots []string
+	uploadsMu    sync.Mutex
+	uploads      map[string]*chunkUploadSession
 }
 
 func NewExplorer(allowedRoots []string) *Explorer {
@@ -68,7 +71,12 @@ func NewExplorer(allowedRoots []string) *Explorer {
 	for _, r := range allowedRoots {
 		cleaned = append(cleaned, filepath.Clean(r))
 	}
-	return &Explorer{allowedRoots: cleaned}
+	ex := &Explorer{
+		allowedRoots: cleaned,
+		uploads:      make(map[string]*chunkUploadSession),
+	}
+	go ex.cleanupStaleUploadsLoop()
+	return ex
 }
 
 func (e *Explorer) RootSummaries() []RootSummary {
@@ -220,11 +228,15 @@ func (e *Explorer) Browse(dirPath string) (*BrowseResponse, error) {
 
 	var list []FileEntry
 	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".nexus-upload-") || strings.HasPrefix(name, ".nexus-part-") {
+			continue
+		}
 		info, err := entry.Info()
 		if err != nil {
 			continue
 		}
-		list = append(list, buildFileEntry(filepath.Join(clean, entry.Name()), info))
+		list = append(list, buildFileEntry(filepath.Join(clean, name), info))
 	}
 
 	sort.Slice(list, func(i, j int) bool {
