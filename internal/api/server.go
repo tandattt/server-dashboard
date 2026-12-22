@@ -128,6 +128,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/services", s.authMgr.RequirePerm(config.PermProcessesView, s.handleServices))
 	mux.HandleFunc("/api/services/action", s.authMgr.RequirePerm(config.PermProcessesControl, s.handleServiceAction))
 	mux.HandleFunc("/api/services/logs", s.authMgr.RequirePerm(config.PermProcessesView, s.handleServiceLogs))
+	mux.HandleFunc("/api/services/user/create", s.authMgr.RequirePerm(config.PermProcessesControl, s.handleCreateUserService))
 
 	// Storage & File/Image Explorer
 	mux.HandleFunc("/api/storage/roots", s.authMgr.RequirePerm(config.PermStorageView, s.handleStorageRoots))
@@ -1275,9 +1276,10 @@ func (s *Server) handleProcessSignal(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleServices(w http.ResponseWriter, r *http.Request) {
 	actor := s.actorName(r)
+	scope := r.URL.Query().Get("scope")
 	search := r.URL.Query().Get("search")
 	onlyFeatured := r.URL.Query().Get("featured") == "true"
-	rawList, err := services.List(search, onlyFeatured)
+	rawList, err := services.ListScope(scope, search, onlyFeatured)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1291,6 +1293,7 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"services": list,
 		"isRoot":   os.Geteuid() == 0,
+		"scope":    scope,
 	})
 }
 
@@ -1303,6 +1306,7 @@ func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Unit   string `json:"unit"`
 		Action string `json:"action"`
+		Scope  string `json:"scope"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid JSON")
@@ -1312,7 +1316,7 @@ func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "Tài khoản không được cấp quyền điều khiển dịch vụ này")
 		return
 	}
-	if err := services.Control(req.Unit, req.Action); err != nil {
+	if err := services.ControlScope(req.Scope, req.Unit, req.Action); err != nil {
 		s.auditLog.RecordActor(actor, "systemd", req.Action, req.Unit, "failed", err.Error())
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -1323,17 +1327,39 @@ func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 	unit := r.URL.Query().Get("unit")
+	scope := r.URL.Query().Get("scope")
 	if !s.cfg.CanAccessService(s.actorName(r), unit) {
 		writeErr(w, http.StatusForbidden, "Tài khoản không được cấp quyền xem nhật ký dịch vụ này")
 		return
 	}
 	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
-	logs, err := services.Logs(unit, lines)
+	logs, err := services.LogsScope(scope, unit, lines)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+}
+
+func (s *Server) handleCreateUserService(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	actor := s.actorName(r)
+	var req services.CreateUserServiceRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	unit, err := services.CreateUserService(req)
+	if err != nil {
+		s.auditLog.RecordActor(actor, "systemd", "create-user", req.Name, "failed", err.Error())
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.auditLog.RecordActor(actor, "systemd", "create-user", unit, "success", "Created user service "+unit)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "unit": unit})
 }
 
 func (s *Server) handleStorageRoots(w http.ResponseWriter, r *http.Request) {

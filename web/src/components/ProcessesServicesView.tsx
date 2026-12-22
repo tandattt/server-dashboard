@@ -10,6 +10,7 @@ import {
   RotateCw,
   ScrollText,
   Star,
+  Plus,
   X,
 } from 'lucide-react';
 import { ProcessInfo, ServiceUnit } from '../types';
@@ -28,9 +29,20 @@ export const ProcessesServicesView: React.FC = () => {
 
   // Services state
   const [services, setServices] = useState<ServiceUnit[]>([]);
+  const [svcScope, setSvcScope] = useState<'system' | 'user'>('system');
   const [svcSearch, setSvcSearch] = useState('');
   const [onlyFeatured, setOnlyFeatured] = useState(false);
   const [isRoot, setIsRoot] = useState(false);
+
+  // Add User Service modal
+  const [addOpen, setAddOpen] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newDesc, setNewDesc] = useState('');
+  const [newExec, setNewExec] = useState('');
+  const [newWorkDir, setNewWorkDir] = useState('');
+  const [newEnv, setNewEnv] = useState('');
+  const [newEnableNow, setNewEnableNow] = useState(true);
+  const [creating, setCreating] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [logTitle, setLogTitle] = useState('');
@@ -55,7 +67,7 @@ export const ProcessesServicesView: React.FC = () => {
     setLoading(true);
     try {
       const res = await apiFetch<{ services: ServiceUnit[]; isRoot: boolean }>(
-        `/api/services?search=${encodeURIComponent(svcSearch)}&featured=${onlyFeatured}`
+        `/api/services?scope=${svcScope}&search=${encodeURIComponent(svcSearch)}&featured=${onlyFeatured}`
       );
       setServices(res.services || []);
       setIsRoot(res.isRoot);
@@ -75,7 +87,7 @@ export const ProcessesServicesView: React.FC = () => {
     } else {
       loadServices();
     }
-  }, [subTab, procSearch, procSort, autoRefresh, svcSearch, onlyFeatured]);
+  }, [subTab, procSearch, procSort, autoRefresh, svcScope, svcSearch, onlyFeatured]);
 
   const sendSignal = async (p: ProcessInfo, signal: string) => {
     const isKill = signal === 'SIGKILL';
@@ -102,10 +114,11 @@ export const ProcessesServicesView: React.FC = () => {
   };
 
   const controlService = async (unit: string, action: string) => {
+    const scopeFlag = svcScope === 'user' ? ' --user' : '';
     const ok = await confirmDialog({
-      title: 'Điều khiển Dịch vụ Systemd',
+      title: svcScope === 'user' ? 'Điều khiển Dịch vụ User (systemd --user)' : 'Điều khiển Dịch vụ Systemd',
       target: unit,
-      message: `Hệ thống sẽ thực thi lệnh "systemctl ${action} ${unit}".`,
+      message: `Hệ thống sẽ thực thi lệnh "systemctl${scopeFlag} ${action} ${unit}".`,
       confirmText: `${action.toUpperCase()} Service`,
       variant: action === 'stop' ? 'danger' : 'warning',
     });
@@ -113,7 +126,7 @@ export const ProcessesServicesView: React.FC = () => {
     try {
       await apiFetch('/api/services/action', {
         method: 'POST',
-        body: JSON.stringify({ unit, action }),
+        body: JSON.stringify({ unit, action, scope: svcScope }),
       });
       toast.success(`Đã ${action} dịch vụ thành công`, unit);
       loadServices();
@@ -124,12 +137,45 @@ export const ProcessesServicesView: React.FC = () => {
 
   const openServiceLogs = async (unit: string) => {
     try {
-      const res = await apiFetch<{ logs: string }>(`/api/services/logs?unit=${encodeURIComponent(unit)}&lines=200`);
-      setLogTitle(`journalctl -u ${unit}`);
+      const res = await apiFetch<{ logs: string }>(
+        `/api/services/logs?scope=${svcScope}&unit=${encodeURIComponent(unit)}&lines=200`
+      );
+      setLogTitle(`journalctl${svcScope === 'user' ? ' --user' : ''} -u ${unit}`);
       setLogContent(res.logs || '(Không có nhật ký hoặc cần quyền adm/root)');
       setLogOpen(true);
     } catch (e: any) {
       toast.error(`Không thể đọc nhật ký của ${unit}`, e.message);
+    }
+  };
+
+  const handleCreateUserService = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreating(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; unit: string }>('/api/services/user/create', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: newName,
+          description: newDesc,
+          execStart: newExec,
+          workingDir: newWorkDir,
+          environment: newEnv,
+          enableNow: newEnableNow,
+        }),
+      });
+      toast.success('Đã tạo dịch vụ User thành công', res.unit);
+      setAddOpen(false);
+      setNewName('');
+      setNewDesc('');
+      setNewExec('');
+      setNewWorkDir('');
+      setNewEnv('');
+      setNewEnableNow(true);
+      loadServices();
+    } catch (err: any) {
+      toast.error('Không thể tạo dịch vụ', err.message);
+    } finally {
+      setCreating(false);
     }
   };
 
@@ -276,32 +322,65 @@ export const ProcessesServicesView: React.FC = () => {
         </div>
       ) : (
         <div className="bg-slate-900/75 border border-slate-800 rounded-2xl p-4 space-y-3">
-          {!isRoot && (
+          {svcScope === 'system' && !isRoot && (
             <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
               Xem trạng thái & đọc Journalctl Logs hoạt động bình thường. Để bấm <b>Start / Stop / Restart</b> dịch vụ Systemd, hãy chạy Dashboard qua <code>server-dashboard.service</code> (quyền root).
             </div>
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="relative">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                value={svcSearch}
-                onChange={(e) => setSvcSearch(e.target.value)}
-                placeholder="Tìm cloudflared, nginx, docker, ssh, tailscaled..."
-                className="pl-9 pr-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-100 focus:outline-none focus:border-cyan-500 w-72"
-              />
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex rounded-xl bg-slate-950 border border-slate-800 p-0.5 text-xs">
+                <button
+                  onClick={() => setSvcScope('system')}
+                  className={`px-3 py-1 rounded-lg cursor-pointer font-medium ${
+                    svcScope === 'system' ? 'bg-amber-500/20 text-amber-300' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  System Services
+                </button>
+                <button
+                  onClick={() => setSvcScope('user')}
+                  className={`px-3 py-1 rounded-lg cursor-pointer font-medium ${
+                    svcScope === 'user' ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  User Services (--user)
+                </button>
+              </div>
+
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  value={svcSearch}
+                  onChange={(e) => setSvcSearch(e.target.value)}
+                  placeholder={svcScope === 'user' ? 'Tìm dsh-web...' : 'Tìm cloudflared, nginx, docker, ssh, tailscaled...'}
+                  className="pl-9 pr-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-100 focus:outline-none focus:border-cyan-500 w-72"
+                />
+              </div>
             </div>
 
-            <label className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={onlyFeatured}
-                onChange={(e) => setOnlyFeatured(e.target.checked)}
-                className="accent-amber-500"
-              />
-              <span>Chỉ hiện dịch vụ cốt lõi của Server</span>
-            </label>
+            <div className="flex items-center gap-2.5">
+              <label className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={onlyFeatured}
+                  onChange={(e) => setOnlyFeatured(e.target.checked)}
+                  className="accent-amber-500"
+                />
+                <span>Chỉ hiện dịch vụ cốt lõi</span>
+              </label>
+
+              {svcScope === 'user' && (
+                <button
+                  onClick={() => setAddOpen(true)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-xs font-semibold text-cyan-200 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Thêm dịch vụ</span>
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="overflow-x-auto">
@@ -380,6 +459,101 @@ export const ProcessesServicesView: React.FC = () => {
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {addOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleCreateUserService}
+            className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden"
+          >
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-800">
+              <h3 className="text-sm font-bold text-white">Thêm Dịch vụ User (systemd --user)</h3>
+              <button
+                type="button"
+                onClick={() => setAddOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              <div>
+                <label className="block text-slate-300 mb-1">Tên dịch vụ (.service tự thêm nếu thiếu) *</label>
+                <input
+                  required
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  placeholder="vd: dsh-web"
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-slate-100 focus:outline-none focus:border-cyan-500"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-300 mb-1">Mô tả</label>
+                <input
+                  value={newDesc}
+                  onChange={(e) => setNewDesc(e.target.value)}
+                  placeholder="vd: DeepSeek Harness Web UI"
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-slate-100 focus:outline-none focus:border-cyan-500"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-300 mb-1">Lệnh chạy (ExecStart) *</label>
+                <input
+                  required
+                  value={newExec}
+                  onChange={(e) => setNewExec(e.target.value)}
+                  placeholder="/home/tdat/.nvm/versions/node/v24.16.0/bin/npx -y @deepseek-ai/dsh@0.3.0-rc.4 web --no-open"
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-300 mb-1">Thư mục làm việc (WorkingDirectory)</label>
+                <input
+                  value={newWorkDir}
+                  onChange={(e) => setNewWorkDir(e.target.value)}
+                  placeholder="/home/tdat"
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-300 mb-1">Biến môi trường (mỗi dòng KEY=VALUE)</label>
+                <textarea
+                  rows={2}
+                  value={newEnv}
+                  onChange={(e) => setNewEnv(e.target.value)}
+                  placeholder="PATH=/home/tdat/.nvm/versions/node/v24.16.0/bin:/usr/local/bin:/usr/bin:/bin"
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
+                />
+              </div>
+              <label className="flex items-center gap-2 text-slate-300 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={newEnableNow}
+                  onChange={(e) => setNewEnableNow(e.target.checked)}
+                  className="accent-cyan-500"
+                />
+                <span>Tự động bật và chạy ngay (enable --now)</span>
+              </label>
+            </div>
+            <div className="flex justify-end gap-2 px-5 py-3.5 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setAddOpen(false)}
+                className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={creating}
+                className="px-3.5 py-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+              >
+                {creating ? 'Đang tạo...' : 'Tạo dịch vụ'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 
