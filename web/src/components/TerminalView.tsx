@@ -23,6 +23,7 @@ import { useFeedback } from './Feedback';
 
 interface Props {
   initialCwd?: string;
+  isActive?: boolean;
 }
 
 const quickDirs = [
@@ -53,7 +54,7 @@ const colorDots: { id: TerminalSnippet['color']; label: string; dot: string }[] 
   { id: 'purple', label: 'Tím', dot: 'bg-purple-400' },
 ];
 
-export const TerminalView: React.FC<Props> = ({ initialCwd = '/home/tdat/src' }) => {
+export const TerminalView: React.FC<Props> = ({ initialCwd = '/home/tdat/src', isActive = true }) => {
   const { toast, confirmDialog } = useFeedback();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<XTerm | null>(null);
@@ -177,8 +178,9 @@ export const TerminalView: React.FC<Props> = ({ initialCwd = '/home/tdat/src' })
     };
   }, [cwd, sessionId]);
 
-  // Refit terminal when quick-command editor opens/closes so viewport stays sharp
+  // Refit terminal when quick-command editor opens/closes or when switching back to this tab
   useEffect(() => {
+    if (!isActive) return;
     const t = window.setTimeout(() => {
       if (fitRef.current && termRef.current) {
         fitRef.current.fit();
@@ -194,7 +196,7 @@ export const TerminalView: React.FC<Props> = ({ initialCwd = '/home/tdat/src' })
       }
     }, 60);
     return () => window.clearTimeout(t);
-  }, [formOpen, manageMode, snippets.length]);
+  }, [formOpen, manageMode, snippets.length, isActive]);
 
   const runSnippet = (s: TerminalSnippet) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {

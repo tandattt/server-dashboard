@@ -49,6 +49,26 @@ type TabKey =
   | 'screen'
   | 'settings';
 
+const TAB_TO_PATH: Record<TabKey, string> = {
+  overview: '/',
+  apps: '/apps',
+  docker: '/docker',
+  ports: '/ports',
+  tunnels: '/tunnels',
+  processes: '/processes',
+  storage: '/storage',
+  terminal: '/terminal',
+  screen: '/screen',
+  settings: '/settings',
+};
+
+function getTabFromLocation(): TabKey {
+  const seg = window.location.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
+  if (!seg || seg === 'overview') return 'overview';
+  if (seg in TAB_TO_PATH) return seg as TabKey;
+  return 'overview';
+}
+
 export function App() {
   const { activeSummary: uploadSummary } = useUploadManager();
   const [authed, setAuthed] = useState<boolean>(!!getToken());
@@ -59,8 +79,61 @@ export function App() {
   const [loggingIn, setLoggingIn] = useState(false);
   const [lockoutSec, setLockoutSec] = useState(0);
 
-  const [activeTab, setActiveTab] = useState<TabKey>('overview');
+  const initialTab = getTabFromLocation();
+  const [activeTab, setActiveTab] = useState<TabKey>(initialTab);
+  const [visitedTabs, setVisitedTabs] = useState<Set<TabKey>>(() => new Set<TabKey>([initialTab]));
   const [wsLive, setWsLive] = useState(false);
+
+  const navigateTab = useCallback((tab: TabKey, replaceHistory = false) => {
+    setActiveTab(tab);
+    setVisitedTabs((prev) => {
+      if (prev.has(tab)) return prev;
+      const next = new Set(prev);
+      next.add(tab);
+      return next;
+    });
+    const targetPath = TAB_TO_PATH[tab] || '/';
+    if (window.location.pathname !== targetPath) {
+      if (replaceHistory) {
+        window.history.replaceState({ tab }, '', targetPath);
+      } else {
+        window.history.pushState({ tab }, '', targetPath);
+      }
+    }
+  }, []);
+
+  // Sync browser Back / Forward buttons with active sidebar menu
+  useEffect(() => {
+    const onPopState = () => {
+      const nextTab = getTabFromLocation();
+      setActiveTab(nextTab);
+      setVisitedTabs((prev) => {
+        if (prev.has(nextTab)) return prev;
+        const next = new Set(prev);
+        next.add(nextTab);
+        return next;
+      });
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Pre-warm heavy data tabs (Apps, Docker, Ports & Tunnels) in background right after login
+  // so even the very first click opens in 0ms with zero waiting!
+  useEffect(() => {
+    if (!authed) return;
+    const t = window.setTimeout(() => {
+      setVisitedTabs((prev) => {
+        const next = new Set(prev);
+        next.add('overview');
+        next.add('apps');
+        next.add('docker');
+        next.add('ports');
+        return next;
+      });
+    }, 300);
+    return () => window.clearTimeout(t);
+  }, [authed]);
 
   // Live overview state
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
@@ -333,7 +406,7 @@ export function App() {
               return (
                 <button
                   key={item.id}
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => navigateTab(item.id)}
                   className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium transition cursor-pointer shrink-0 md:shrink ${
                     active
                       ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
@@ -397,7 +470,7 @@ export function App() {
         </div>
       </aside>
 
-      {/* Main Content Area */}
+      {/* Main Content Area — Keep-Alive visited tabs for 0ms instant switching without reload flash */}
       <main
         className={
           activeTab === 'screen'
@@ -405,64 +478,95 @@ export function App() {
             : 'flex-1 min-w-0 min-h-0 h-full p-4 md:p-6 overflow-y-auto'
         }
       >
-        {activeTab === 'overview' && (
-          <OverviewView
-            snapshot={snapshot}
-            history={history}
-            dockerStatus={dockerStatus}
-            portSummary={portSummary}
-            apps={apps}
-            tunnelsTotal={tunnelsTotal}
-            tunnelsHealthy={tunnelsHealthy}
-            agents={agents}
-            topProcesses={topProcesses}
-            onNavigate={(t) => setActiveTab(t as TabKey)}
-          />
+        {visitedTabs.has('overview') && (
+          <div className={activeTab === 'overview' ? 'block' : 'hidden'}>
+            <OverviewView
+              snapshot={snapshot}
+              history={history}
+              dockerStatus={dockerStatus}
+              portSummary={portSummary}
+              apps={apps}
+              tunnelsTotal={tunnelsTotal}
+              tunnelsHealthy={tunnelsHealthy}
+              agents={agents}
+              topProcesses={topProcesses}
+              onNavigate={(t) => navigateTab(t as TabKey)}
+            />
+          </div>
         )}
 
-        {activeTab === 'apps' && (
-          <AppsView
-            onOpenTerminalAt={(dir) => {
-              setTerminalCwd(dir);
-              setActiveTab('terminal');
-            }}
-            onBrowseFolder={(dir) => {
-              setStoragePath(dir);
-              setActiveTab('storage');
-            }}
-          />
+        {visitedTabs.has('apps') && (
+          <div className={activeTab === 'apps' ? 'block' : 'hidden'}>
+            <AppsView
+              onOpenTerminalAt={(dir) => {
+                setTerminalCwd(dir);
+                navigateTab('terminal');
+              }}
+              onBrowseFolder={(dir) => {
+                setStoragePath(dir);
+                navigateTab('storage');
+              }}
+            />
+          </div>
         )}
 
-        {activeTab === 'docker' && <DockerView />}
-
-        {activeTab === 'ports' && <PortsTunnelsView initialMode="ports" />}
-
-        {activeTab === 'tunnels' && <PortsTunnelsView initialMode="tunnels" />}
-
-        {activeTab === 'processes' && <ProcessesServicesView />}
-
-        {activeTab === 'storage' && (
-          <StorageView
-            initialPath={storagePath}
-            onOpenTerminalAt={(dir) => {
-              setTerminalCwd(dir);
-              setActiveTab('terminal');
-            }}
-          />
+        {visitedTabs.has('docker') && (
+          <div className={activeTab === 'docker' ? 'block' : 'hidden'}>
+            <DockerView />
+          </div>
         )}
 
-        {activeTab === 'terminal' && <TerminalView initialCwd={terminalCwd} />}
+        {(visitedTabs.has('ports') || visitedTabs.has('tunnels')) && (
+          <div className={activeTab === 'ports' || activeTab === 'tunnels' ? 'block' : 'hidden'}>
+            <PortsTunnelsView initialMode={activeTab === 'tunnels' ? 'tunnels' : 'ports'} />
+          </div>
+        )}
 
-        {activeTab === 'screen' && <ScreenStreamView onStreamStateChange={setScreenEnabled} />}
+        {visitedTabs.has('processes') && (
+          <div className={activeTab === 'processes' ? 'block' : 'hidden'}>
+            <ProcessesServicesView />
+          </div>
+        )}
 
-        {activeTab === 'settings' && <SettingsAuditView currentUsername={username} />}
+        {visitedTabs.has('storage') && (
+          <div className={activeTab === 'storage' ? 'block' : 'hidden'}>
+            <StorageView
+              initialPath={storagePath}
+              onOpenTerminalAt={(dir) => {
+                setTerminalCwd(dir);
+                navigateTab('terminal');
+              }}
+            />
+          </div>
+        )}
+
+        {visitedTabs.has('terminal') && (
+          <div className={activeTab === 'terminal' ? 'block' : 'hidden'}>
+            <TerminalView initialCwd={terminalCwd} isActive={activeTab === 'terminal'} />
+          </div>
+        )}
+
+        {visitedTabs.has('screen') && (
+          <div className={activeTab === 'screen' ? 'h-full min-h-0 flex flex-col' : 'hidden'}>
+            <ScreenStreamView
+              isActive={activeTab === 'screen'}
+              onStreamStateChange={setScreenEnabled}
+            />
+          </div>
+        )}
+
+        {visitedTabs.has('settings') && (
+          <div className={activeTab === 'settings' ? 'block' : 'hidden'}>
+            <SettingsAuditView currentUsername={username} />
+          </div>
+        )}
       </main>
 
       <FloatingUploadTray
         visible={activeTab !== 'storage'}
         onOpenStorageAt={(dir) => {
           setStoragePath(dir);
-          setActiveTab('storage');
+          navigateTab('storage');
         }}
       />
     </div>
