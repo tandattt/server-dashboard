@@ -67,24 +67,45 @@ type dirSizeCacheEntry struct {
 
 type Explorer struct {
 	allowedRoots []string
+	blockedPaths []string
 	uploadsMu    sync.Mutex
 	uploads      map[string]*chunkUploadSession
 	sizeCacheMu  sync.RWMutex
 	dirSizeCache map[string]dirSizeCacheEntry
 }
 
-func NewExplorer(allowedRoots []string) *Explorer {
+func NewExplorer(allowedRoots []string, blockedPaths ...string) *Explorer {
 	var cleaned []string
 	for _, r := range allowedRoots {
 		cleaned = append(cleaned, filepath.Clean(r))
 	}
+	var blocked []string
+	for _, b := range blockedPaths {
+		if strings.TrimSpace(b) != "" {
+			blocked = append(blocked, filepath.Clean(b))
+		}
+	}
 	ex := &Explorer{
 		allowedRoots: cleaned,
+		blockedPaths: blocked,
 		uploads:      make(map[string]*chunkUploadSession),
 		dirSizeCache: make(map[string]dirSizeCacheEntry),
 	}
 	go ex.cleanupStaleUploadsLoop()
 	return ex
+}
+
+func (e *Explorer) isBlockedPath(resolved string) bool {
+	for _, b := range e.blockedPaths {
+		rb := b
+		if r, err := filepath.EvalSymlinks(b); err == nil {
+			rb = r
+		}
+		if resolved == rb || strings.HasPrefix(resolved, rb+string(os.PathSeparator)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Explorer) getCachedDirSize(path string) (int64, bool) {
@@ -176,6 +197,35 @@ func (e *Explorer) RootSummaries() []RootSummary {
 	return out
 }
 
+// SummariesForPaths builds RootSummary cards for a custom list of allowed folder paths
+// (used when a user has folder-level scope restrictions).
+func (e *Explorer) SummariesForPaths(paths []string) []RootSummary {
+	out := make([]RootSummary, 0, len(paths))
+	for _, p := range paths {
+		resolved, _, err := e.validatePath(p)
+		if err != nil {
+			continue
+		}
+		label := fmt.Sprintf("%s (%s)", filepath.Base(resolved), resolved)
+		rs := RootSummary{Label: label, Path: resolved}
+		if st, err := os.Stat(resolved); err == nil && st.IsDir() {
+			rs.Exists = true
+			bytes, cnt := quickDirStats(resolved, 20000)
+			rs.TotalBytes = bytes
+			rs.FileCount = cnt
+		}
+		out = append(out, rs)
+	}
+	return out
+}
+
+// ResolvePath resolves symlinks and validates that target is within server-allowed roots
+// and not in blocked paths, returning the canonical path for user folder-scope checks.
+func (e *Explorer) ResolvePath(target string) (string, error) {
+	resolved, _, err := e.validatePath(target)
+	return resolved, err
+}
+
 func quickDirStats(root string, limit int) (int64, int) {
 	var total int64
 	var files int
@@ -225,6 +275,9 @@ func (e *Explorer) validatePath(target string) (string, string, error) {
 	resolved, err := resolvePathWithNonExistentTail(clean)
 	if err != nil {
 		return "", "", err
+	}
+	if e.isBlockedPath(resolved) {
+		return "", "", errors.New("thư mục chứa cấu hình bảo mật hệ thống không được phép truy cập qua trình duyệt tệp")
 	}
 
 	for _, rootResolved := range e.resolvedRoots() {
@@ -306,6 +359,9 @@ func (e *Explorer) Browse(dirPath string) (*BrowseResponse, error) {
 			continue
 		}
 		fullPath := filepath.Join(clean, name)
+		if e.isBlockedPath(fullPath) {
+			continue
+		}
 		fe := buildFileEntry(fullPath, info)
 		if fe.IsDir {
 			if cachedSz, ok := e.getCachedDirSize(fullPath); ok {
@@ -703,8 +759,22 @@ func (e *Explorer) ServeImageOrDownload(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	ext := strings.ToLower(filepath.Ext(clean))
-	if ct := mime.TypeByExtension(ext); ct != "" {
-		w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+
+	// Only allow inline rendering for safe raster image formats (NEVER .svg, .html, .js to block Same-Origin Stored XSS)
+	safeInlineRaster := false
+	switch ext {
+	case ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".ico":
+		safeInlineRaster = true
+	}
+	if safeInlineRaster {
+		if ct := mime.TypeByExtension(ext); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		}
+	} else {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filepath.Base(clean)))
 	}
 	http.ServeFile(w, r, clean)
 }

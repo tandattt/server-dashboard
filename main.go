@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"time"
 
 	"server-dashboard/internal/api"
 	"server-dashboard/internal/config"
@@ -31,7 +32,13 @@ func main() {
 	fmt.Printf("  Projects dir : %s\n", cfg.SrcRoot)
 	fmt.Printf("========================================================\n")
 
-	if err := http.ListenAndServe(cfg.ListenAddr, srv.Handler()); err != nil {
+	httpSrv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	if err := httpSrv.ListenAndServe(); err != nil {
 		log.Fatalf("Server stopped: %v", err)
 	}
 }

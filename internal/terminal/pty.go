@@ -9,6 +9,8 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/gorilla/websocket"
+
+	"server-dashboard/internal/auth"
 )
 
 type controlMsg struct {
@@ -21,9 +23,7 @@ type controlMsg struct {
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  8192,
 	WriteBufferSize: 8192,
-	CheckOrigin: func(r *http.Request) bool {
-		return true
-	},
+	CheckOrigin:     auth.CheckSameOrigin,
 }
 
 func ServeWS(w http.ResponseWriter, r *http.Request, defaultDir string) {

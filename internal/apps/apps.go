@@ -703,6 +703,16 @@ func (m *Manager) RunComposeAction(appID, composeFile, action string) (string, e
 		}
 	} else {
 		composeFile = filepath.Base(composeFile)
+		validCompose := false
+		for _, cf := range composeCandidates {
+			if cf == composeFile {
+				validCompose = true
+				break
+			}
+		}
+		if !validCompose {
+			return "", errors.New("tệp docker-compose không hợp lệ")
+		}
 	}
 	if composeFile == "" {
 		return "", errors.New("ứng dụng này không có tệp docker-compose")

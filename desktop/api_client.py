@@ -47,15 +47,18 @@ class APIClient:
         self.username = "admin"
 
     def auto_login_local(self) -> bool:
-        """Automatically authenticates using local settings.json if readable by current desktop user."""
+        """Automatically authenticates on local loopback using data/.local-desktop-key (zero plaintext password)."""
         try:
-            if os.path.exists(self.settings_path):
-                with open(self.settings_path, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-                user = cfg.get("username", "admin")
-                pw = cfg.get("password", "")
-                if user and pw:
-                    return self.login_sync(user, pw)
+            key_path = os.path.join(os.path.dirname(self.settings_path), ".local-desktop-key")
+            if os.path.exists(key_path):
+                with open(key_path, "r", encoding="utf-8") as f:
+                    key = f.read().strip()
+                if key:
+                    res = self.request_sync("POST", "/api/auth/local-desktop", {"key": key}, timeout=4)
+                    self.token = res.get("token", "")
+                    self.username = res.get("username", "admin")
+                    if self.token:
+                        return True
         except Exception:
             pass
         return False
@@ -95,7 +98,7 @@ class APIClient:
             raise RuntimeError(str(e)) from e
 
     def fetch_raw_bytes_sync(self, file_path: str, timeout: float = 8.0) -> bytes:
-        q = urllib.parse.urlencode({"path": file_path, "token": self.token})
+        q = urllib.parse.urlencode({"path": file_path})
         url = f"{self.base_url}/api/storage/raw?{q}"
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
