@@ -22,33 +22,13 @@ import {
   FolderUp,
 } from 'lucide-react';
 import { RootSummary, BrowseResponse, FileEntry } from '../types';
-import { apiFetch, formatBytes, getToken, rawFileUrl } from '../api';
+import { apiFetch, formatBytes, rawFileUrl } from '../api';
 import { useFeedback } from './Feedback';
+import { QueuedFile, StorageUploadQueuePanel, useUploadManager } from './UploadManager';
 
 interface Props {
   initialPath?: string;
   onOpenTerminalAt: (dir: string) => void;
-}
-
-interface QueuedFile {
-  file: globalThis.File;
-  relPath: string;
-}
-
-interface UploadProgressState {
-  targetDir: string;
-  totalFiles: number;
-  totalBytes: number;
-  loadedBytes: number;
-  percent: number;
-}
-
-interface UploadResponse {
-  ok: boolean;
-  uploaded: number;
-  overwritten: number;
-  totalBytes: number;
-  errors?: string[];
 }
 
 // Recursively extract files and folder structures from drag-and-drop DataTransfer
@@ -131,52 +111,9 @@ async function extractDroppedFiles(dt: DataTransfer): Promise<QueuedFile[]> {
   return results;
 }
 
-function uploadBatchXHR(
-  destDir: string,
-  batch: QueuedFile[],
-  onProgress: (loadedBytes: number) => void
-): Promise<UploadResponse> {
-  return new Promise((resolve, reject) => {
-    const fd = new FormData();
-    for (const item of batch) {
-      fd.append('path', item.relPath);
-      fd.append('file', item.file, item.file.name);
-    }
-
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', `/api/storage/upload?dir=${encodeURIComponent(destDir)}`);
-    const token = getToken();
-    if (token) {
-      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-    }
-
-    xhr.upload.onprogress = (ev) => {
-      if (ev.lengthComputable) {
-        onProgress(ev.loaded);
-      }
-    };
-
-    xhr.onload = () => {
-      let data: any = {};
-      try {
-        data = xhr.responseText ? JSON.parse(xhr.responseText) : {};
-      } catch {
-        data = { error: xhr.responseText };
-      }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(data as UploadResponse);
-      } else {
-        reject(new Error(data?.error || `HTTP ${xhr.status}`));
-      }
-    };
-
-    xhr.onerror = () => reject(new Error('Lỗi kết nối mạng khi tải tệp lên'));
-    xhr.send(fd);
-  });
-}
-
 export const StorageView: React.FC<Props> = ({ initialPath, onOpenTerminalAt }) => {
   const { toast, confirmDialog } = useFeedback();
+  const { enqueueUpload, subscribeCompletion } = useUploadManager();
   const [roots, setRoots] = useState<RootSummary[]>([]);
   const [browse, setBrowse] = useState<BrowseResponse | null>(null);
   const [selectedFile, setSelectedFile] = useState<FileEntry | null>(null);
@@ -198,10 +135,9 @@ export const StorageView: React.FC<Props> = ({ initialPath, onOpenTerminalAt }) 
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
 
-  // Drag & Drop + Upload progress state
+  // Drag & Drop state
   const [dragOverList, setDragOverList] = useState(false);
   const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
-  const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
   const dragDepthRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
@@ -353,92 +289,19 @@ export const StorageView: React.FC<Props> = ({ initialPath, onOpenTerminalAt }) 
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [editing, handleSaveFile]);
 
-  // Upload queue with smart batching (stays under Cloudflare 100MB per-request limit)
-  const performUpload = async (destDir: string, items: QueuedFile[]) => {
-    if (!items.length || !destDir) return;
-
-    const MAX_BATCH_BYTES = 45 * 1024 * 1024;
-    const MAX_BATCH_FILES = 50;
-    const batches: QueuedFile[][] = [];
-    let currentBatch: QueuedFile[] = [];
-    let currentBatchBytes = 0;
-
-    for (const item of items) {
-      if (
-        currentBatch.length > 0 &&
-        (currentBatch.length >= MAX_BATCH_FILES || currentBatchBytes + item.file.size > MAX_BATCH_BYTES)
-      ) {
-        batches.push(currentBatch);
-        currentBatch = [];
-        currentBatchBytes = 0;
-      }
-      currentBatch.push(item);
-      currentBatchBytes += item.file.size;
-    }
-    if (currentBatch.length > 0) batches.push(currentBatch);
-
-    const totalBytes = items.reduce((acc, it) => acc + it.file.size, 0);
-    setUploadProgress({
-      targetDir: destDir,
-      totalFiles: items.length,
-      totalBytes,
-      loadedBytes: 0,
-      percent: 0,
-    });
-
-    let completedBytes = 0;
-    let totalUploaded = 0;
-    let totalOverwritten = 0;
-    const allErrors: string[] = [];
-
-    try {
-      for (const batch of batches) {
-        const batchBytes = batch.reduce((acc, it) => acc + it.file.size, 0);
-        const res = await uploadBatchXHR(destDir, batch, (loadedInBatch) => {
-          const clamped = Math.min(loadedInBatch, batchBytes);
-          const overallLoaded = completedBytes + clamped;
-          const pct = totalBytes > 0 ? Math.min(99, Math.round((overallLoaded / totalBytes) * 100)) : 100;
-          setUploadProgress({
-            targetDir: destDir,
-            totalFiles: items.length,
-            totalBytes,
-            loadedBytes: overallLoaded,
-            percent: pct,
-          });
-        });
-        completedBytes += batchBytes;
-        totalUploaded += res.uploaded || 0;
-        totalOverwritten += res.overwritten || 0;
-        if (res.errors?.length) allErrors.push(...res.errors);
-      }
-
-      setUploadProgress({
-        targetDir: destDir,
-        totalFiles: items.length,
-        totalBytes,
-        loadedBytes: totalBytes,
-        percent: 100,
-      });
-
-      const destLabel = destDir.split('/').pop() || destDir;
-      if (totalUploaded > 0) {
-        const overwriteNote = totalOverwritten > 0 ? ` (ghi đè ${totalOverwritten} tệp trùng)` : '';
-        toast.success(`Đã truyền ${totalUploaded} tệp vào ${destLabel}${overwriteNote}`, destDir);
-      }
-      if (allErrors.length > 0) {
-        toast.warning(`Có ${allErrors.length} tệp lỗi`, allErrors.slice(0, 2).join('; '));
-      }
-
-      // Refresh current directory & keep open file refreshed if overwritten
-      if (browse?.currentPath) {
-        await openDir(browse.currentPath, selectedFile?.path);
-      }
+  // Refresh directory listing & root summaries automatically whenever a background upload completes
+  useEffect(() => {
+    return subscribeCompletion((destDir) => {
       loadRoots();
-    } catch (e: any) {
-      toast.error('Tải tệp lên thất bại', e.message);
-    } finally {
-      window.setTimeout(() => setUploadProgress(null), 500);
-    }
+      if (browse?.currentPath && (browse.currentPath === destDir || destDir.startsWith(browse.currentPath + '/'))) {
+        openDir(browse.currentPath, selectedFile?.path);
+      }
+    });
+  }, [browse?.currentPath, loadRoots, openDir, selectedFile?.path, subscribeCompletion]);
+
+  const performUpload = (destDir: string, items: QueuedFile[]) => {
+    if (!items.length || !destDir) return;
+    enqueueUpload(destDir, items);
   };
 
   // Drag & Drop handlers on the main file list pane
@@ -680,29 +543,8 @@ export const StorageView: React.FC<Props> = ({ initialPath, onOpenTerminalAt }) 
           })}
       </div>
 
-      {/* Upload Progress Banner */}
-      {uploadProgress && (
-        <div className="bg-cyan-950/50 border border-cyan-500/40 rounded-2xl p-3.5 space-y-2">
-          <div className="flex items-center justify-between gap-3 text-xs">
-            <div className="flex items-center gap-2 text-cyan-200 font-medium min-w-0">
-              <Upload className="w-4 h-4 text-cyan-400 animate-bounce shrink-0" />
-              <span className="truncate">
-                Đang truyền {uploadProgress.totalFiles} tệp vào{' '}
-                <code className="text-white">{uploadProgress.targetDir}</code>...
-              </span>
-            </div>
-            <span className="font-mono text-cyan-300 shrink-0">
-              {formatBytes(uploadProgress.loadedBytes)} / {formatBytes(uploadProgress.totalBytes)} ({uploadProgress.percent}%)
-            </span>
-          </div>
-          <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden">
-            <div
-              className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-150"
-              style={{ width: `${uploadProgress.percent}%` }}
-            />
-          </div>
-        </div>
-      )}
+      {/* Persistent Background Upload Queue Panel */}
+      <StorageUploadQueuePanel />
 
       {/* Split Explorer & Editor/Previewer */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">

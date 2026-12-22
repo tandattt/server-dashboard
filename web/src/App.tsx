@@ -35,6 +35,7 @@ import { StorageView } from './components/StorageView';
 import { TerminalView } from './components/TerminalView';
 import { ScreenStreamView } from './components/ScreenStreamView';
 import { SettingsAuditView } from './components/SettingsAuditView';
+import { FloatingUploadTray, useUploadManager } from './components/UploadManager';
 
 type TabKey =
   | 'overview'
@@ -49,6 +50,7 @@ type TabKey =
   | 'settings';
 
 export function App() {
+  const { activeSummary: uploadSummary } = useUploadManager();
   const [authed, setAuthed] = useState<boolean>(!!getToken());
   const [username, setUsername] = useState('admin');
   const [loginUser, setLoginUser] = useState('admin');
@@ -285,7 +287,12 @@ export function App() {
     { id: 'ports', label: 'Ports & Sockets', icon: <Radio className="w-4 h-4" />, badge: portSummary?.listeningTcp },
     { id: 'tunnels', label: 'Cloudflare & Gateways', icon: <Globe className="w-4 h-4" />, badge: tunnelsTotal || undefined },
     { id: 'processes', label: 'Tiến trình & Systemd', icon: <Activity className="w-4 h-4" /> },
-    { id: 'storage', label: 'Dung lượng & Tệp / Ảnh', icon: <FolderOpen className="w-4 h-4" /> },
+    {
+      id: 'storage',
+      label: 'Dung lượng & Tệp / Ảnh',
+      icon: <FolderOpen className="w-4 h-4" />,
+      badge: uploadSummary.activeCount > 0 ? `↑${uploadSummary.overallPercent}%` : undefined,
+    },
     { id: 'terminal', label: 'Web Terminal (PTY)', icon: <Terminal className="w-4 h-4" /> },
     {
       id: 'screen',
@@ -446,6 +453,13 @@ export function App() {
         {activeTab === 'settings' && <SettingsAuditView currentUsername={username} />}
       </main>
 
+      <FloatingUploadTray
+        visible={activeTab !== 'storage'}
+        onOpenStorageAt={(dir) => {
+          setStoragePath(dir);
+          setActiveTab('storage');
+        }}
+      />
     </div>
   );
 }
