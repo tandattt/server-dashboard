@@ -21,6 +21,7 @@ import (
 	"server-dashboard/internal/docker"
 	"server-dashboard/internal/ports"
 	"server-dashboard/internal/processes"
+	"server-dashboard/internal/screen"
 	"server-dashboard/internal/services"
 	"server-dashboard/internal/storage"
 	"server-dashboard/internal/system"
@@ -39,6 +40,7 @@ type Server struct {
 	procMgr      *processes.Manager
 	storageEx    *storage.Explorer
 	snippets     *terminal.SnippetStore
+	screenMgr    *screen.Manager
 	webFS        fs.FS
 }
 
@@ -61,6 +63,7 @@ func NewServer(cfg *config.Config, webFS fs.FS) *Server {
 		procMgr:      pm,
 		storageEx:    storage.NewExplorer(cfg.AllowedRoots),
 		snippets:     terminal.NewSnippetStore(cfg.DataDir),
+		screenMgr:    screen.NewManager(cfg.GetScreenStreamEnabled()),
 		webFS:        webFS,
 	}
 }
@@ -130,6 +133,13 @@ func (s *Server) Handler() http.Handler {
 	// Interactive Web Terminal (PTY) & Saved Quick Commands
 	mux.HandleFunc("/api/ws/terminal", s.authMgr.Middleware(s.handleTerminalWS))
 	mux.HandleFunc("/api/terminal/snippets", s.authMgr.Middleware(s.handleTerminalSnippets))
+
+	// Interactive Screen Stream & Remote Desktop Control
+	mux.HandleFunc("/api/ws/screen", s.authMgr.Middleware(s.handleScreenWS))
+	mux.HandleFunc("/api/screen/status", s.authMgr.Middleware(s.handleScreenStatus))
+	mux.HandleFunc("/api/screen/toggle", s.authMgr.Middleware(s.handleScreenToggle))
+	mux.HandleFunc("/api/screen/frame", s.authMgr.Middleware(s.handleScreenFrame))
+	mux.HandleFunc("/api/screen/input", s.authMgr.Middleware(s.handleScreenInput))
 
 	// Static SPA fallback
 	mux.HandleFunc("/", s.handleSPA)
@@ -982,6 +992,85 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 	s.auditLog.Record("terminal", "open_pty", r.URL.Query().Get("cwd"), "success", "Mở phiên Web Terminal")
 	terminal.ServeWS(w, r, s.cfg.SrcRoot)
+}
+
+func (s *Server) handleScreenWS(w http.ResponseWriter, r *http.Request) {
+	clientIP, _ := auth.ClientIP(r)
+	s.auditLog.Record("screen", "open_stream", clientIP, "success", "Mở phiên Stream Màn Hình trực tiếp")
+	s.screenMgr.ServeWS(w, r)
+}
+
+func (s *Server) handleScreenStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.screenMgr.Status())
+}
+
+func (s *Server) handleScreenToggle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	if err := s.cfg.SetScreenStreamEnabled(req.Enabled); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.screenMgr.SetEnabled(req.Enabled)
+	act := "disable_stream"
+	detail := "Đã tắt Stream Màn Hình (lưu trạng thái OFF - 0% CPU)"
+	if req.Enabled {
+		act = "enable_stream"
+		detail = "Đã bật Stream Màn Hình (lưu trạng thái ON)"
+	}
+	clientIP, _ := auth.ClientIP(r)
+	s.auditLog.Record("screen", act, clientIP, "success", detail)
+	writeJSON(w, http.StatusOK, s.screenMgr.Status())
+}
+
+func (s *Server) handleScreenFrame(w http.ResponseWriter, r *http.Request) {
+	frame, meta, err := s.screenMgr.GetSnapshotFrame(3 * time.Second)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	if meta != nil {
+		w.Header().Set("X-Screen-Backend", meta.Backend)
+		w.Header().Set("X-Screen-Monitor", meta.ActiveMonitor)
+		w.Header().Set("X-Logical-Width", strconv.Itoa(meta.LogicalWidth))
+		w.Header().Set("X-Logical-Height", strconv.Itoa(meta.LogicalHeight))
+		w.Header().Set("X-Stream-Width", strconv.Itoa(meta.StreamWidth))
+		w.Header().Set("X-Stream-Height", strconv.Itoa(meta.StreamHeight))
+	}
+	if r.URL.Query().Get("download") == "1" {
+		ts := time.Now().Format("20060102-150405")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="nexusops-screen-%s.jpg"`, ts))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(frame)
+}
+
+func (s *Server) handleScreenInput(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if err != nil || len(raw) == 0 {
+		writeErr(w, http.StatusBadRequest, "Dữ liệu điều khiển không hợp lệ")
+		return
+	}
+	if err := s.screenMgr.SendCommand(raw); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleTerminalSnippets(w http.ResponseWriter, r *http.Request) {
