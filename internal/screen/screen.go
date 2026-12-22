@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"server-dashboard/internal/auth"
 )
 
 //go:embed helper.py
@@ -68,7 +70,6 @@ type subscriber struct {
 type Manager struct {
 	mu          sync.RWMutex
 	writeMu     sync.Mutex
-	enabled     bool
 	cmd         *exec.Cmd
 	stdin       io.WriteCloser
 	running     bool
@@ -88,9 +89,8 @@ type Manager struct {
 	prefMonitor string
 }
 
-func NewManager(initialEnabled bool) *Manager {
+func NewManager() *Manager {
 	return &Manager{
-		enabled:     initialEnabled,
 		subs:        make(map[*subscriber]struct{}),
 		frameReady:  make(chan struct{}),
 		prefFPS:     20,
@@ -103,7 +103,7 @@ func NewManager(initialEnabled bool) *Manager {
 var wsUpgrader = websocket.Upgrader{
 	ReadBufferSize:  8192,
 	WriteBufferSize: 256 * 1024,
-	CheckOrigin:     func(r *http.Request) bool { return true },
+	CheckOrigin:     auth.CheckSameOrigin,
 }
 
 type desktopEnv struct {
@@ -303,14 +303,14 @@ func (m *Manager) readStdoutLoop(cmd *exec.Cmd, r io.Reader) {
 				close(m.frameReady)
 				firstFrameSignaled = true
 			}
-			hasActive := m.enabled && (len(m.subs) > 0 || time.Now().Before(m.httpLeaseTo))
+			hasActive := len(m.subs) > 0 || time.Now().Before(m.httpLeaseTo)
 			if hasActive {
 				// Auto-recover after brief delay if viewers are still connected
 				go func() {
 					time.Sleep(800 * time.Millisecond)
 					m.mu.Lock()
 					defer m.mu.Unlock()
-					if m.enabled && (len(m.subs) > 0 || time.Now().Before(m.httpLeaseTo)) {
+					if len(m.subs) > 0 || time.Now().Before(m.httpLeaseTo) {
 						_ = m.ensureStartedLocked()
 					}
 				}()
@@ -439,40 +439,6 @@ func (m *Manager) terminateProcess(stdin io.WriteCloser, cmd *exec.Cmd) {
 	}
 }
 
-func (m *Manager) SetEnabled(enabled bool) {
-	var stdin io.WriteCloser
-	var cmd *exec.Cmd
-
-	m.mu.Lock()
-	m.enabled = enabled
-	stateMsg, _ := json.Marshal(map[string]any{
-		"type":    "state",
-		"enabled": enabled,
-	})
-	for sub := range m.subs {
-		select {
-		case sub.eventCh <- stateMsg:
-		default:
-		}
-	}
-	if !enabled && m.running {
-		stdin, cmd = m.stopNowLocked()
-	} else if enabled && len(m.subs) > 0 && !m.running {
-		_ = m.ensureStartedLocked()
-	}
-	m.mu.Unlock()
-
-	if stdin != nil || cmd != nil {
-		m.terminateProcess(stdin, cmd)
-	}
-}
-
-func (m *Manager) IsEnabled() bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.enabled
-}
-
 func (m *Manager) scheduleIdleStopLocked() {
 	if len(m.subs) > 0 || time.Now().Before(m.httpLeaseTo) {
 		return
@@ -572,7 +538,6 @@ func (m *Manager) Status() map[string]any {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return map[string]any{
-		"enabled":   m.enabled,
 		"running":   m.running,
 		"viewers":   len(m.subs),
 		"meta":      m.latestMeta,
@@ -584,10 +549,6 @@ func (m *Manager) Status() map[string]any {
 // and returns the latest JPEG frame + metadata.
 func (m *Manager) GetSnapshotFrame(timeout time.Duration) ([]byte, *StreamMeta, error) {
 	m.mu.Lock()
-	if !m.enabled {
-		m.mu.Unlock()
-		return nil, nil, errors.New("stream màn hình đang tắt (hãy bật Stream để xem)")
-	}
 	m.httpLeaseTo = time.Now().Add(5 * time.Second)
 	if err := m.ensureStartedLocked(); err != nil {
 		m.mu.Unlock()
@@ -630,7 +591,7 @@ func (m *Manager) scheduleHttpLeaseCheckLocked() {
 	})
 }
 
-func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request) {
+func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, canControl bool) {
 	conn, err := wsUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
@@ -643,16 +604,6 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	m.mu.Lock()
-	isEnabled := m.enabled
-	if !isEnabled {
-		m.mu.Unlock()
-		statePayload, _ := json.Marshal(map[string]any{
-			"type":    "state",
-			"enabled": false,
-		})
-		_ = conn.WriteMessage(websocket.TextMessage, statePayload)
-		return
-	}
 	m.subs[sub] = struct{}{}
 	startErr := m.ensureStartedLocked()
 	initFrame := m.latestFrame
@@ -743,6 +694,9 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request) {
 			if peek.Type == "ping" {
 				pong, _ := json.Marshal(map[string]any{"type": "pong", "ts": peek.TS})
 				_ = writeWS(websocket.TextMessage, pong)
+				continue
+			}
+			if !canControl {
 				continue
 			}
 			_ = m.SendCommand(data)
