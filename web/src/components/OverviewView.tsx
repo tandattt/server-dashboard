@@ -73,9 +73,6 @@ function HostInfo({ snapshot }: { snapshot: Snapshot }) {
     };
   }, [open]);
 
-  const power = snapshot.power.acOnline
-    ? 'Nguồn AC'
-    : snapshot.power.hasBattery ? 'Đang dùng pin' : 'Không rõ';
   const memory = snapshot.memoryHardware;
   const maxCapacity = memory?.maxCapacity;
   const extraCapacity = maxCapacity && memory?.installed && maxCapacity >= memory.installed
@@ -86,9 +83,6 @@ function HostInfo({ snapshot }: { snapshot: Snapshot }) {
     ['Hệ điều hành', snapshot.platform || snapshot.os || 'Không rõ'],
     ['Kernel', [snapshot.kernel, snapshot.arch].filter(Boolean).join(' · ') || 'Không rõ'],
     ['CPU', `${snapshot.cpuModel} · ${snapshot.cpuCores} luồng${snapshot.cpuMhz > 0 ? ` · ${Math.round(snapshot.cpuMhz)} MHz` : ''}`],
-    ['Uptime', formatUptime(snapshot.uptimeSec)],
-    ['Tiến trình', snapshot.processCount],
-    ['Nguồn điện', snapshot.power.hasBattery && snapshot.power.batteryPercent >= 0 ? `${power} · Pin ${snapshot.power.batteryPercent}%` : power],
   ];
 
   return (
@@ -148,10 +142,8 @@ function HostInfo({ snapshot }: { snapshot: Snapshot }) {
             <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-xs text-slate-200">
               <dt className="text-slate-400">Loại RAM</dt>
               <dd>{memory?.types?.join(' / ') || 'Không đọc được từ máy chủ'}</dd>
-              <dt className="text-slate-400">Đang dùng / Tổng</dt>
-              <dd>{snapshot.memTotal > 0 ? `${formatBytes(snapshot.memUsed)} / ${formatBytes(snapshot.memTotal)}` : '—'}</dd>
-              <dt className="text-slate-400">Còn khả dụng</dt>
-              <dd className="font-semibold text-emerald-400">{snapshot.memTotal > 0 ? formatBytes(snapshot.memAvailable) : '—'}</dd>
+              <dt className="text-slate-400">Dung lượng RAM</dt>
+              <dd>{memory?.installed ? formatBytes(memory.installed) : snapshot.memTotal > 0 ? formatBytes(snapshot.memTotal) : '—'}</dd>
               <dt className="text-slate-400">Khe trống theo BIOS</dt>
               <dd>{memory?.emptySlots !== undefined ? `${memory.emptySlots} / ${memory.reportedSlots}` : 'Không xác định'}</dd>
               <dt className="text-slate-400">RAM tối đa theo BIOS</dt>
@@ -183,17 +175,6 @@ function HostInfo({ snapshot }: { snapshot: Snapshot }) {
               </ul>
             ) : (
               <p className="mt-2 text-xs text-slate-400">Không đọc được thông tin ổ đĩa.</p>
-            )}
-            {!!snapshot.disks?.length && (
-              <ul aria-label="Dung lượng các phân vùng đã gắn" className="mt-2 space-y-1.5 text-xs">
-                {snapshot.disks.map((disk) => (
-                  <li key={disk.mountpoint} className="wrap-break-word text-slate-400">
-                    <span className="font-mono text-slate-200">{disk.mountpoint}</span>
-                    {' · '}{disk.fstype} · Dùng {formatBytes(disk.used)} / {formatBytes(disk.total)}
-                    {' · '}<span className="text-emerald-400">Trống {formatBytes(disk.free)}</span>
-                  </li>
-                ))}
-              </ul>
             )}
           </div>
         </section>
