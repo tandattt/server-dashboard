@@ -22,6 +22,7 @@ import (
 	"server-dashboard/internal/auth"
 	"server-dashboard/internal/config"
 	"server-dashboard/internal/docker"
+	"server-dashboard/internal/machines"
 	"server-dashboard/internal/ports"
 	"server-dashboard/internal/processes"
 	"server-dashboard/internal/screen"
@@ -33,6 +34,7 @@ import (
 )
 
 type Server struct {
+	machines     machines.Store
 	cfg          *config.Config
 	authMgr      *auth.Manager
 	loginLimiter *auth.LoginLimiter
@@ -75,8 +77,18 @@ var wsUpgrader = websocket.Upgrader{
 	CheckOrigin: auth.CheckSameOrigin,
 }
 
+func (s *Server) handleMachines(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.cfg.GetUserView(s.actorName(r))
+	if !ok || user.Role != "admin" || (r.Header.Get("Origin") != "" && !auth.CheckSameOrigin(r)) || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+		writeErr(w, http.StatusForbidden, "Chỉ quản trị viên được quản lý máy.")
+		return
+	}
+	s.machines.Configure(w, r)
+}
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/center", s.authMgr.Middleware(s.handleMachines))
 
 	// Auth & Account endpoints
 	mux.HandleFunc("/api/auth/login", s.handleLogin)
@@ -161,7 +173,12 @@ func (s *Server) Handler() http.Handler {
 	// Static SPA fallback
 	mux.HandleFunc("/", s.handleSPA)
 
-	return withSecurityHeaders(mux)
+	handler := withSecurityHeaders(mux)
+	s.machines.Start(s.cfg.DataDir, handler, func() machines.Summary {
+		snap := s.collector.Latest()
+		return machines.Summary{Hostname: snap.Hostname, Platform: snap.Platform, CPU: snap.CPUPercent, RAM: snap.MemPercent}
+	})
+	return handler
 }
 
 func withSecurityHeaders(next http.Handler) http.Handler {
