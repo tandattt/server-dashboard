@@ -1,0 +1,6 @@
+@import "tailwindcss";
+
+:root { color-scheme: dark; }
+button, select { cursor: pointer; }
+button:disabled { cursor: default; }
+dialog { max-height: 90dvh; }
