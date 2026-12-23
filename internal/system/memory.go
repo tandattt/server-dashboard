@@ -24,11 +24,27 @@ func readMemoryHardware() *MemoryHardware {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, "dmidecode", "--type", "16,17").Output()
-	if err != nil {
-		return nil
+
+	var output []byte
+	var err error
+	for _, args := range [][]string{
+		{"dmidecode", "--type", "16", "--type", "17"},
+		{"sudo", "-n", "/usr/sbin/dmidecode", "--type", "16", "--type", "17"},
+		{"sudo", "-n", "dmidecode", "--type", "16", "--type", "17"},
+	} {
+		output, err = exec.CommandContext(ctx, args[0], args[1:]...).Output()
+		if err == nil && len(output) > 0 {
+			if hw := parseMemoryHardware(string(output)); hw != nil {
+				return hw
+			}
+		}
 	}
-	return parseMemoryHardware(string(output))
+	return nil
+}
+
+// CheckDMIAccess reports whether BIOS/SMBIOS RAM hardware info is currently readable.
+func CheckDMIAccess() bool {
+	return readMemoryHardware() != nil
 }
 
 type memoryDMIRecord struct {

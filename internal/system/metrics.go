@@ -159,6 +159,26 @@ func NewCollector() *Collector {
 	return c
 }
 
+// RefreshMemoryHardware re-checks BIOS/DMI RAM info if not yet cached (e.g. right after
+// granting NOPASSWD dmidecode permission) so Overview updates immediately without restart.
+func (c *Collector) RefreshMemoryHardware() bool {
+	c.mu.RLock()
+	has := c.memoryHardware != nil
+	c.mu.RUnlock()
+	if has {
+		return true
+	}
+	hw := readMemoryHardware()
+	if hw == nil {
+		return false
+	}
+	c.mu.Lock()
+	c.memoryHardware = hw
+	c.latest.MemoryHardware = hw
+	c.mu.Unlock()
+	return true
+}
+
 func (c *Collector) Start(interval time.Duration) {
 	go func() {
 		ticker := time.NewTicker(interval)
@@ -226,7 +246,9 @@ func (c *Collector) sample() Snapshot {
 	var snap Snapshot
 	snap.Timestamp = now.UnixMilli()
 	snap.CPUModel = c.cpuModel
+	c.mu.RLock()
 	snap.MemoryHardware = c.memoryHardware
+	c.mu.RUnlock()
 	snap.CPUCores = runtime.NumCPU()
 	snap.IsRoot = os.Geteuid() == 0
 	snap.CurrentUser = os.Getenv("USER")

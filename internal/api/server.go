@@ -150,6 +150,7 @@ func (s *Server) Handler() http.Handler {
 	// Interactive Web Terminal (PTY) & Saved Quick Commands
 	mux.HandleFunc("/api/ws/terminal", s.authMgr.RequirePerm(config.PermTerminalAccess, s.handleTerminalWS))
 	mux.HandleFunc("/api/terminal/snippets", s.authMgr.RequirePerm(config.PermTerminalAccess, s.handleTerminalSnippets))
+	mux.HandleFunc("/api/terminal/setup-commands", s.authMgr.RequirePerm(config.PermTerminalAccess, s.handleTerminalSetupCommands))
 
 	// Interactive Screen Stream & Remote Desktop Control
 	mux.HandleFunc("/api/ws/screen", s.authMgr.RequirePerm(config.PermScreenView, s.handleScreenWS))
@@ -1905,6 +1906,57 @@ func (s *Server) handleTerminalSnippets(w http.ResponseWriter, r *http.Request) 
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}
+}
+
+func (s *Server) handleTerminalSetupCommands(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	type setupCmd struct {
+		ID          string `json:"id"`
+		Label       string `json:"label"`
+		Description string `json:"description"`
+		Command     string `json:"command"`
+		Done        bool   `json:"done"`
+	}
+
+	dStatus := s.dockerCli.Status()
+	dockerOK := dStatus.Available && !dStatus.PermissionErr
+	dmiOK := s.collector.RefreshMemoryHardware()
+
+	cfNopasswdOK := os.Geteuid() == 0
+	if !cfNopasswdOK {
+		if _, err := os.Stat("/etc/sudoers.d/nexusops-cloudflared"); err == nil {
+			cfNopasswdOK = true
+		}
+	}
+
+	cmds := []setupCmd{
+		{
+			ID:          "setup-dmidecode",
+			Label:       "Cấp quyền đọc RAM (BIOS)",
+			Description: "Cho phép đọc loại RAM (DDR4/DDR5), số khe trống và RAM tối đa theo BIOS mà không cần chạy dashboard bằng root.",
+			Command:     `printf '%s ALL=(root) NOPASSWD: /usr/sbin/dmidecode --type 16 --type 17\n' "$USER" | sudo tee /etc/sudoers.d/nexusops-dmidecode && sudo chmod 440 /etc/sudoers.d/nexusops-dmidecode && sudo visudo -cf /etc/sudoers.d/nexusops-dmidecode`,
+			Done:        dmiOK,
+		},
+		{
+			ID:          "setup-docker-acl",
+			Label:       "Cấp quyền Docker Socket",
+			Description: "Cho phép NexusOps đọc và điều khiển Docker Containers / Images qua /var/run/docker.sock.",
+			Command:     `sudo setfacl -m u:$USER:rw /var/run/docker.sock`,
+			Done:        dockerOK,
+		},
+		{
+			ID:          "setup-cf-nopasswd",
+			Label:       "Restart Cloudflared không cần mật khẩu",
+			Description: "Cho phép nút Tự Restart Cloudflared trên NexusOps chạy trực tiếp không cần nhập mật khẩu sudo.",
+			Command:     `echo "$USER ALL=(root) NOPASSWD: /usr/bin/systemctl restart cloudflared.service" | sudo tee /etc/sudoers.d/nexusops-cloudflared && sudo chmod 440 /etc/sudoers.d/nexusops-cloudflared`,
+			Done:        cfNopasswdOK,
+		},
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"commands": cmds})
 }
 
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {

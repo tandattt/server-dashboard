@@ -631,23 +631,37 @@ func DeleteCloudflaredRoute(cfgPath, backupDir, hostname string) error {
 	return writeCloudflaredDoc(cfgPath, backupDir, doc)
 }
 
-func RestartCloudflared() (restarted bool, needsSudo bool, message string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-
-	var cmd *exec.Cmd
+func CanRestartCloudflared() bool {
 	if os.Geteuid() == 0 {
-		cmd = exec.CommandContext(ctx, "systemctl", "restart", "cloudflared.service")
-	} else {
-		cmd = exec.CommandContext(ctx, "sudo", "-n", "systemctl", "restart", "cloudflared.service")
+		return true
 	}
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		return true, false, "Đã khởi động lại cloudflared.service thành công!"
+	if _, err := os.Stat("/etc/sudoers.d/nexusops-cloudflared"); err == nil {
+		return true
 	}
-	outStr := strings.TrimSpace(string(out))
-	if os.Geteuid() != 0 {
-		return false, true, "Cần quyền root để restart cloudflared. Hãy chạy 'sudo systemctl restart cloudflared' trong Terminal (hoặc cài service root bằng install-service.sh)."
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sudo", "-n", "-l", "/usr/bin/systemctl", "restart", "cloudflared.service")
+	return cmd.Run() == nil
+}
+
+// RestartCloudflared schedules a graceful restart of cloudflared.service after a brief 350ms delay
+// so the HTTP 200 response finishes flushing cleanly even when the user accesses NexusOps through
+// Cloudflare Tunnel itself (preventing false HTTP 502 errors).
+func RestartCloudflared() (restarted bool, needsSudo bool, message string) {
+	if !CanRestartCloudflared() {
+		return false, true, "Cần quyền root để restart cloudflared. Hãy chạy lệnh 1 lần 'Restart Cloudflared không cần mật khẩu' trong Web Terminal."
 	}
-	return false, false, fmt.Sprintf("Lỗi restart cloudflared: %v (%s)", err, outStr)
+
+	time.AfterFunc(350*time.Millisecond, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		var cmd *exec.Cmd
+		if os.Geteuid() == 0 {
+			cmd = exec.CommandContext(ctx, "/usr/bin/systemctl", "restart", "cloudflared.service")
+		} else {
+			cmd = exec.CommandContext(ctx, "sudo", "-n", "/usr/bin/systemctl", "restart", "cloudflared.service")
+		}
+		_ = cmd.Run()
+	})
+	return true, false, "Đã gửi lệnh khởi động lại cloudflared.service! Nếu đang vào qua domain Cloudflare, kết nối sẽ tự hồi phục sau 3–5 giây."
 }

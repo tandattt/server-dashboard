@@ -30,7 +30,6 @@ func DefaultSnippets() []Snippet {
 		{ID: "def-ports", Label: "ss -tulnp", Command: "ss -tulnp", AutoEnter: true, Color: "slate"},
 		{ID: "def-disk-ram", Label: "df -h & free -h", Command: "df -h && echo '---' && free -h", AutoEnter: true, Color: "slate"},
 		{ID: "def-docker", Label: "docker ps -a", Command: "docker ps -a", AutoEnter: true, Color: "cyan"},
-		{ID: "def-acl", Label: "Cấp quyền Docker Socket", Command: "sudo setfacl -m u:$USER:rw /var/run/docker.sock", AutoEnter: true, Color: "amber"},
 		{ID: "def-cf", Label: "cloudflared status", Command: "systemctl status cloudflared --no-pager", AutoEnter: true, Color: "emerald"},
 		{ID: "def-cf-restart", Label: "Restart Cloudflared", Command: "sudo systemctl restart cloudflared", AutoEnter: true, Color: "amber"},
 		{ID: "def-top", Label: "Top CPU processes", Command: "ps -eo pid,user,pcpu,pmem,comm --sort=-pcpu | head -n 15", AutoEnter: true, Color: "purple"},

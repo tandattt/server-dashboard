@@ -208,8 +208,10 @@ export const PortsTunnelsView: React.FC<{ initialMode?: 'ports' | 'tunnels' }> =
         { method: 'POST' }
       );
       if (res.restarted) {
-        toast.success('Đã khởi động lại Cloudflared', res.message);
-        loadData();
+        toast.success('Đã gửi lệnh Restart Cloudflared', res.message);
+        window.setTimeout(() => {
+          loadData();
+        }, 4500);
       } else {
         toast.warning('Cần quyền Root để Restart Cloudflared', res.message);
       }
