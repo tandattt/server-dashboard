@@ -12,7 +12,6 @@ import {
   Shield,
   Users,
   LogOut,
-  Server,
   Wifi,
   WifiOff,
   Lock,
@@ -73,6 +72,18 @@ function getTabFromLocation(): TabKey {
   if (!seg || seg === 'overview') return 'overview';
   if (seg in TAB_TO_PATH) return seg as TabKey;
   return 'overview';
+}
+
+function NexusLogo({ size }: { size: number }) {
+  return (
+    <img
+      src="/nexusops.svg"
+      alt=""
+      width={size}
+      height={size}
+      className="shrink-0 rounded-[15%] bg-white"
+    />
+  );
 }
 
 export function App() {
@@ -338,9 +349,7 @@ export function App() {
       <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
         <div className="w-full max-w-md bg-slate-900/90 border border-slate-800 rounded-3xl p-8 shadow-2xl space-y-6">
           <div className="flex items-center gap-3">
-            <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-cyan-400 to-indigo-500 flex items-center justify-center shadow-lg shadow-cyan-500/20">
-              <Server className="w-6 h-6 text-slate-950" />
-            </div>
+            <NexusLogo size={44} />
             <div>
               <h1 className="text-xl font-bold text-white tracking-tight">NexusOps Control</h1>
               <p className="text-xs text-slate-400">Trung tâm Quan sát & Điều hành Server</p>
@@ -444,9 +453,7 @@ export function App() {
       {/* Mobile Slim Top Header with Right Hamburger (☰) Button */}
       <header className="md:hidden shrink-0 h-12 px-3 bg-slate-900/95 border-b border-slate-800/90 flex items-center justify-between gap-2 z-30">
         <div className="flex items-center gap-2 min-w-0">
-          <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-cyan-400 to-indigo-500 flex items-center justify-center shadow-md shadow-cyan-500/20 shrink-0">
-            <Server className="w-4 h-4 text-slate-950" />
-          </div>
+          <NexusLogo size={28} />
           <div className="min-w-0">
             <div className="text-xs font-bold text-white leading-tight truncate">
               {activeNavItem?.label || 'NexusOps'}
@@ -482,9 +489,7 @@ export function App() {
             <div className="flex flex-col min-h-0 flex-1">
               <div className="p-3.5 border-b border-slate-800 flex items-center justify-between shrink-0">
                 <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-cyan-400 to-indigo-500 flex items-center justify-center">
-                    <Server className="w-4 h-4 text-slate-950" />
-                  </div>
+                  <NexusLogo size={32} />
                   <div>
                     <div className="text-sm font-bold text-white leading-tight">NexusOps</div>
                     <div className="text-[11px] text-slate-400 font-mono truncate max-w-[140px]">
@@ -576,9 +581,7 @@ export function App() {
         <div className="flex flex-col min-h-0 flex-1">
           <div className="p-4 border-b border-slate-800/90 flex items-center justify-between shrink-0">
             <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-400 to-indigo-500 flex items-center justify-center shadow-md shadow-cyan-500/20">
-                <Server className="w-5 h-5 text-slate-950" />
-              </div>
+              <NexusLogo size={36} />
               <div>
                 <div className="text-sm font-bold text-white leading-tight">NexusOps</div>
                 <div className="text-[11px] text-slate-400 font-mono truncate max-w-[140px]">

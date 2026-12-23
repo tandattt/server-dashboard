@@ -11,7 +11,7 @@ import gi
 gi.require_version('Gtk', '3.0')
 gi.require_version('Gdk', '3.0')
 gi.require_version('AyatanaAppIndicator3', '0.1')
-from gi.repository import Gtk, Gdk, GLib, AyatanaAppIndicator3
+from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, AyatanaAppIndicator3
 
 from api_client import APIClient, format_rate
 from theme import apply_dark_theme, add_cls, make_btn, make_label, FeedbackManager
@@ -77,6 +77,15 @@ class NexusOpsDesktopWindow(Gtk.Window):
         else:
             self.root_stack.set_visible_child_name("login")
 
+    def _brand_title(self, title, size):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        icon = self.get_icon()
+        if icon is not None:
+            logo = icon.scale_simple(size, size, GdkPixbuf.InterpType.BILINEAR)
+            row.pack_start(Gtk.Image.new_from_pixbuf(logo), False, False, 0)
+        row.pack_start(make_label(title, cls="title-lg"), False, False, 0)
+        return row
+
     def _build_login_page(self):
         wrap = add_cls(Gtk.Box(orientation=Gtk.Orientation.VERTICAL), "main-bg")
         card = add_cls(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10), "modal-card")
@@ -84,7 +93,7 @@ class NexusOpsDesktopWindow(Gtk.Window):
         card.set_valign(Gtk.Align.CENTER)
         card.set_size_request(380, -1)
 
-        card.pack_start(make_label("NexusOps Native Desktop", cls="title-lg"), False, False, 0)
+        card.pack_start(self._brand_title("NexusOps Native Desktop", 32), False, False, 0)
         card.pack_start(make_label("Ứng dụng quản trị Server siêu nhẹ (Không dùng trình duyệt)", cls="muted"), False, False, 0)
 
         self.login_user = Gtk.Entry()
@@ -124,7 +133,7 @@ class NexusOpsDesktopWindow(Gtk.Window):
         brand.set_margin_bottom(10)
         brand.set_margin_start(14)
         brand.set_margin_end(14)
-        brand.pack_start(make_label("⚡ NexusOps Desktop", cls="title-lg"), False, False, 0)
+        brand.pack_start(self._brand_title("NexusOps Desktop", 22), False, False, 0)
         self.lbl_sidebar_host = make_label("Native GTK • Siêu nhẹ RAM", cls="mono muted")
         brand.pack_start(self.lbl_sidebar_host, False, False, 0)
         sidebar.pack_start(brand, False, False, 0)
