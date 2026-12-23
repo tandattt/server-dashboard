@@ -27,11 +27,10 @@ import {
   Copy,
   X,
 } from 'lucide-react';
-import { wsUrl, formatBytes } from '../api';
+import { wsUrl, formatBytes, screenPrefsKey as PREFS_KEY } from '../api';
 import { ScreenStreamMeta } from '../types';
 import { useFeedback } from './Feedback';
 
-const PREFS_KEY = 'nexusops_screen_prefs_v1';
 
 interface SavedScreenPrefs {
   enabled?: boolean;

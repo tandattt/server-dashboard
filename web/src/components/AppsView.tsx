@@ -268,7 +268,7 @@ export const AppsView: React.FC<Props> = ({ onOpenTerminalAt, onBrowseFolder }) 
                         {app.ports.map((p) => (
                           <a
                             key={p.port}
-                            href={`http://${window.location.hostname}:${p.port}`}
+                            href={`http://${window.frameElement?.getAttribute('data-host') || window.location.hostname}:${p.port}`}
                             target="_blank"
                             rel="noreferrer"
                             className={`inline-flex items-center gap-1.5 text-xs font-mono px-2.5 py-1 rounded-lg border transition ${

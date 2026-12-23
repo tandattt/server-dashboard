@@ -27,7 +27,8 @@ import {
   AgentStatus,
   ProcessInfo,
 } from './types';
-import { apiFetch, wsUrl, formatRate } from './api';
+import { apiFetch, wsUrl, formatRate, nodePath, machineId, screenPrefsKey } from './api';
+import { CenterLink } from './components/CenterLink';
 import { OverviewView } from './components/OverviewView';
 import { AppsView } from './components/AppsView';
 import { DockerView } from './components/DockerView';
@@ -68,7 +69,7 @@ const TAB_TO_PATH: Record<TabKey, string> = {
 };
 
 function getTabFromLocation(): TabKey {
-  const seg = window.location.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
+  const seg = window.location.pathname.slice(nodePath.length).replace(/^\/+|\/+$/g, '').toLowerCase();
   if (!seg || seg === 'overview') return 'overview';
   if (seg in TAB_TO_PATH) return seg as TabKey;
   return 'overview';
@@ -93,6 +94,7 @@ export function App() {
   const [isDefaultPass, setIsDefaultPass] = useState<boolean>(false);
   const [username, setUsername] = useState('admin');
   const [userRole, setUserRole] = useState<string>('admin');
+  const [connectionError, setConnectionError] = useState('');
   const [userPerms, setUserPerms] = useState<string[]>([]);
   const hasPerm = useCallback(
     (perm: string) => userRole === 'admin' || userPerms.includes(perm),
@@ -119,7 +121,7 @@ export function App() {
       next.add(tab);
       return next;
     });
-    const targetPath = TAB_TO_PATH[tab] || '/';
+    const targetPath = nodePath + TAB_TO_PATH[tab];
     if (window.location.pathname !== targetPath) {
       if (replaceHistory) {
         window.history.replaceState({ tab }, '', targetPath);
@@ -180,7 +182,7 @@ export function App() {
   const [storagePath, setStoragePath] = useState('/home/tdat/src');
   const [screenEnabled, setScreenEnabled] = useState<boolean>(() => {
     try {
-      const raw = localStorage.getItem('nexusops_screen_prefs_v1');
+      const raw = localStorage.getItem(screenPrefsKey);
       return raw ? !!JSON.parse(raw).enabled : false;
     } catch {
       return false;
@@ -191,14 +193,19 @@ export function App() {
 
   // Verify HttpOnly session cookie on initial page load
   useEffect(() => {
-    apiFetch<{
+    const readAccount = () => apiFetch<{
       username: string;
       role?: string;
       permissions?: string[];
       isDefaultPassword?: boolean;
       displayAvailable?: boolean;
       displayReason?: string;
-    }>('/api/auth/me')
+    }>('/api/auth/me');
+    readAccount()
+      .catch((err) => {
+        if (machineId && err.status === 401) return readAccount();
+        throw err;
+      })
       .then((r) => {
         setUsername(r.username);
         setUserRole(r.role || 'custom');
@@ -210,7 +217,8 @@ export function App() {
         }
         setAuthed(true);
       })
-      .catch(() => {
+      .catch((err) => {
+        setConnectionError(err.message);
         setAuthed(false);
       })
       .finally(() => {
@@ -360,6 +368,13 @@ export function App() {
     );
   }
 
+  if (machineId && !authed) {
+    return <div className="grid min-h-screen place-content-center gap-4 p-6 text-center text-sm text-slate-300">
+      <p>{connectionError || 'Phiên kết nối đã kết thúc.'}</p>
+      <button className="cursor-pointer text-cyan-300" onClick={() => location.reload()}>Kết nối lại</button>
+    </div>;
+  }
+
   if (!authed) {
     return (
       <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
@@ -485,7 +500,7 @@ export function App() {
               {activeNavItem?.label || 'NexusOps'}
             </div>
             <div className="text-[10px] text-slate-400 font-mono truncate">
-              {snapshot?.hostname || 'tdat-server'}
+              {snapshot?.hostname || (machineId ? 'Đang kết nối…' : 'tdat-server')}
             </div>
           </div>
         </div>
@@ -519,7 +534,7 @@ export function App() {
                   <div>
                     <div className="text-sm font-bold text-white leading-tight">NexusOps</div>
                     <div className="text-[11px] text-slate-400 font-mono truncate max-w-[140px]">
-                      {snapshot?.hostname || 'tdat-server'}
+                      {snapshot?.hostname || (machineId ? 'Đang kết nối…' : 'tdat-server')}
                     </div>
                   </div>
                 </div>
@@ -532,6 +547,7 @@ export function App() {
               </div>
 
               <nav className="p-2.5 space-y-1 flex-1 overflow-y-auto">
+                {!machineId && userRole === 'admin' && <CenterLink />}
                 {navItems.map((item) => {
                   const active = activeTab === item.id;
                   return (
@@ -631,13 +647,14 @@ export function App() {
               <div>
                 <div className="text-sm font-bold text-white leading-tight">NexusOps</div>
                 <div className="text-[11px] text-slate-400 font-mono truncate max-w-[140px]">
-                  {snapshot?.hostname || 'tdat-server'}
+                  {snapshot?.hostname || (machineId ? 'Đang kết nối…' : 'tdat-server')}
                 </div>
               </div>
             </div>
           </div>
 
           <nav className="p-2.5 space-y-1 flex md:flex-col overflow-x-auto md:overflow-y-auto flex-1 min-h-0">
+            {!machineId && userRole === 'admin' && <CenterLink />}
             {navItems.map((item) => {
               const active = activeTab === item.id;
               return (

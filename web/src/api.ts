@@ -3,6 +3,11 @@ try {
   localStorage.removeItem('nexusops_token');
 } catch {}
 
+export const machineId = window.location.pathname.match(/^\/node\/([a-f0-9]+)\//)?.[1];
+export const machinePrefix = machineId ? `/api/machines/${machineId}` : '';
+export const nodePath = machineId ? `/node/${machineId}` : '';
+export const screenPrefsKey = 'nexusops_screen_prefs_v1' + nodePath;
+
 export async function apiFetch<T = any>(path: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     ...((options.headers as Record<string, string>) || {}),
@@ -11,7 +16,7 @@ export async function apiFetch<T = any>(path: string, options: RequestInit = {})
     headers['Content-Type'] = 'application/json';
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(machinePrefix + path, {
     ...options,
     headers,
     credentials: 'same-origin',
@@ -49,13 +54,13 @@ export function wsUrl(path: string, params: Record<string, string> = {}): string
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const search = new URLSearchParams(params);
   const qs = search.toString();
-  return `${proto}//${window.location.host}${path}${qs ? `?${qs}` : ''}`;
+  return `${proto}//${window.location.host}${machinePrefix}${path}${qs ? `?${qs}` : ''}`;
 }
 
 // Same-origin file download/preview URL (authenticated via HttpOnly session cookie, zero token in URL)
 export function rawFileUrl(filePath: string): string {
   const search = new URLSearchParams({ path: filePath });
-  return `/api/storage/raw?${search.toString()}`;
+  return `${machinePrefix}/api/storage/raw?${search.toString()}`;
 }
 
 export function formatBytes(bytes: number, decimals = 1): string {
