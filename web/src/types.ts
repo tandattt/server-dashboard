@@ -105,8 +105,10 @@ export interface Snapshot {
   disks: DiskStat[];
   drives?: {
     name: string;
+    vendor?: string;
     model?: string;
     type?: string;
+    transport?: string;
     capacity: number;
   }[];
   interfaces: NetInterfaceStat[];

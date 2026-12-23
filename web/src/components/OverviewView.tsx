@@ -169,7 +169,7 @@ function HostInfo({ snapshot }: { snapshot: Snapshot }) {
                 {snapshot.drives.map((drive) => (
                   <li key={drive.name} className="wrap-break-word text-slate-400">
                     <span className="font-medium text-slate-200">{drive.model || drive.name}</span>
-                    {' · '}{[drive.model && drive.name, drive.type, formatBytes(drive.capacity)].filter(Boolean).join(' · ')}
+                    {' · '}{[drive.model && drive.name, drive.transport, drive.type, formatBytes(drive.capacity)].filter(Boolean).join(' · ')}
                   </li>
                 ))}
               </ul>

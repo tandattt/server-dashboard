@@ -8,10 +8,38 @@ import (
 )
 
 type DriveInfo struct {
-	Name     string `json:"name"`
-	Model    string `json:"model,omitempty"`
-	Type     string `json:"type,omitempty"`
-	Capacity uint64 `json:"capacity"`
+	Name      string `json:"name"`
+	Vendor    string `json:"vendor,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Type      string `json:"type,omitempty"`
+	Transport string `json:"transport,omitempty"`
+	Capacity  uint64 `json:"capacity"`
+}
+
+func detectDriveTransport(devicePath, name string) string {
+	if strings.HasPrefix(name, "nvme") {
+		return "NVMe"
+	}
+	if strings.HasPrefix(name, "mmcblk") {
+		return "MMC/SD"
+	}
+	resolved, err := filepath.EvalSymlinks(filepath.Join(devicePath, "device"))
+	if err != nil {
+		return ""
+	}
+	low := strings.ToLower(resolved)
+	switch {
+	case strings.Contains(low, "/usb"):
+		return "USB"
+	case strings.Contains(low, "/nvme"):
+		return "NVMe"
+	case strings.Contains(low, "/ata"):
+		return "SATA"
+	case strings.Contains(low, "/virtio"):
+		return "VirtIO"
+	default:
+		return ""
+	}
 }
 
 func readDrives() []DriveInfo {
@@ -35,14 +63,24 @@ func readDrives() []DriveInfo {
 		if err != nil || sectors == 0 {
 			continue
 		}
+		vendor := readBlockAttribute(path, "device/vendor")
+		if strings.EqualFold(vendor, "ATA") {
+			vendor = ""
+		}
+		model := readBlockAttribute(path, "device/model")
+		if vendor != "" && model != "" && !strings.HasPrefix(strings.ToLower(model), strings.ToLower(vendor)) {
+			model = vendor + " " + model
+		}
 		drive := DriveInfo{
-			Name:     name,
-			Model:    readBlockAttribute(path, "device/model"),
-			Capacity: sectors * 512, // sysfs reports size in 512-byte sectors
+			Name:      name,
+			Vendor:    vendor,
+			Model:     model,
+			Transport: detectDriveTransport(path, name),
+			Capacity:  sectors * 512, // sysfs reports size in 512-byte sectors
 		}
 		switch {
 		case strings.HasPrefix(name, "nvme"):
-			drive.Type = "NVMe"
+			drive.Type = "NVMe SSD"
 		case strings.HasPrefix(name, "mmcblk"):
 			drive.Type = readBlockAttribute(path, "device/type")
 			if drive.Type == "MMC" {
@@ -51,9 +89,9 @@ func readDrives() []DriveInfo {
 		default:
 			switch readBlockAttribute(path, "queue/rotational") {
 			case "0":
-				drive.Type = "Không quay"
+				drive.Type = "SSD (Không quay)"
 			case "1":
-				drive.Type = "Ổ quay"
+				drive.Type = "HDD (Ổ quay)"
 			}
 		}
 		drives = append(drives, drive)
