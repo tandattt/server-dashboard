@@ -1,0 +1,21 @@
+name: nexusops-center
+services:
+  center:
+    image: nexusops-center:local
+    build:
+      context: ..
+      dockerfile: center/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${CENTER_PORT:-9091}:9091"
+    environment:
+      CENTER_PASSWORD: ${CENTER_PASSWORD:?Set CENTER_PASSWORD in center/.env}
+    volumes:
+      - center-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  center-data:
