@@ -77,6 +77,13 @@ export interface Snapshot {
   load15: number;
 
   memTotal: number;
+  memoryHardware?: {
+    types?: string[];
+    reportedSlots?: number;
+    emptySlots?: number;
+    maxCapacity?: number;
+    installed?: number;
+  };
   memUsed: number;
   memAvailable: number;
   memFree: number;
@@ -96,6 +103,12 @@ export interface Snapshot {
   maxTempC: number;
   power: PowerInfo;
   disks: DiskStat[];
+  drives?: {
+    name: string;
+    model?: string;
+    type?: string;
+    capacity: number;
+  }[];
   interfaces: NetInterfaceStat[];
   alerts: AlertItem[];
 }

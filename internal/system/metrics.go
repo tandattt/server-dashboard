@@ -109,6 +109,9 @@ type Snapshot struct {
 	SwapFree       uint64  `json:"swapFree"`
 	SwapPercent    float64 `json:"swapPercent"`
 
+	MemoryHardware *MemoryHardware `json:"memoryHardware,omitempty"`
+	Drives         []DriveInfo     `json:"drives,omitempty"`
+
 	DiskReadSec  float64            `json:"diskReadSec"`
 	DiskWriteSec float64            `json:"diskWriteSec"`
 	TotalNetRx   float64            `json:"totalNetRxSec"`
@@ -135,6 +138,8 @@ type Collector struct {
 	prevDiskWr   uint64
 	prevSampleAt time.Time
 	cpuModel     string
+
+	memoryHardware *MemoryHardware
 }
 
 func NewCollector() *Collector {
@@ -149,6 +154,7 @@ func NewCollector() *Collector {
 	if c.cpuModel == "" {
 		c.cpuModel = runtime.GOARCH + " CPU"
 	}
+	c.memoryHardware = readMemoryHardware()
 	c.sample()
 	return c
 }
@@ -220,6 +226,7 @@ func (c *Collector) sample() Snapshot {
 	var snap Snapshot
 	snap.Timestamp = now.UnixMilli()
 	snap.CPUModel = c.cpuModel
+	snap.MemoryHardware = c.memoryHardware
 	snap.CPUCores = runtime.NumCPU()
 	snap.IsRoot = os.Geteuid() == 0
 	snap.CurrentUser = os.Getenv("USER")
@@ -301,6 +308,7 @@ func (c *Collector) sample() Snapshot {
 	}
 
 	// Disks
+	snap.Drives = readDrives()
 	if parts, err := disk.Partitions(false); err == nil {
 		seenDev := make(map[string]bool)
 		for _, p := range parts {

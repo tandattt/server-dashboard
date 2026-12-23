@@ -15,6 +15,8 @@ import {
   Flame,
   ArrowRight,
   MemoryStick,
+  CircleAlert,
+  X,
 } from 'lucide-react';
 import {
   Snapshot,
@@ -41,6 +43,163 @@ interface Props {
   topMemProcesses?: ProcessInfo[];
   onNavigate: (tab: string) => void;
   onInspectProcess?: (opts: { sort: 'cpu' | 'mem'; pids: number[] }) => void;
+}
+
+function HostInfo({ snapshot }: { snapshot: Snapshot }) {
+  const [open, setOpen] = React.useState(false);
+  const container = React.useRef<HTMLDivElement>(null);
+  const trigger = React.useRef<HTMLButtonElement>(null);
+  const panelId = React.useId();
+  const headingId = React.useId();
+
+  React.useEffect(() => {
+    if (!open) return;
+    function dismissOutside(event: PointerEvent) {
+      if (event.target instanceof Node && !container.current?.contains(event.target)) {
+        setOpen(false);
+      }
+    }
+    function dismissOnEscape(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setOpen(false);
+        trigger.current?.focus();
+      }
+    }
+    document.addEventListener('pointerdown', dismissOutside);
+    document.addEventListener('keydown', dismissOnEscape);
+    return () => {
+      document.removeEventListener('pointerdown', dismissOutside);
+      document.removeEventListener('keydown', dismissOnEscape);
+    };
+  }, [open]);
+
+  const power = snapshot.power.acOnline
+    ? 'Nguồn AC'
+    : snapshot.power.hasBattery ? 'Đang dùng pin' : 'Không rõ';
+  const memory = snapshot.memoryHardware;
+  const maxCapacity = memory?.maxCapacity;
+  const extraCapacity = maxCapacity && memory?.installed && maxCapacity >= memory.installed
+    ? maxCapacity - memory.installed
+    : undefined;
+  const details = [
+    ['Máy chủ', snapshot.hostname],
+    ['Hệ điều hành', snapshot.platform || snapshot.os || 'Không rõ'],
+    ['Kernel', [snapshot.kernel, snapshot.arch].filter(Boolean).join(' · ') || 'Không rõ'],
+    ['CPU', `${snapshot.cpuModel} · ${snapshot.cpuCores} luồng${snapshot.cpuMhz > 0 ? ` · ${Math.round(snapshot.cpuMhz)} MHz` : ''}`],
+    ['Uptime', formatUptime(snapshot.uptimeSec)],
+    ['Tiến trình', snapshot.processCount],
+    ['Nguồn điện', snapshot.power.hasBattery && snapshot.power.batteryPercent >= 0 ? `${power} · Pin ${snapshot.power.batteryPercent}%` : power],
+  ];
+
+  return (
+    <div ref={container} className="relative min-w-0 max-w-full">
+      <div className="flex items-center gap-2">
+        <span className="size-2 shrink-0 rounded-full bg-emerald-400" aria-hidden="true" />
+        <h2 className="min-w-0 truncate text-base font-bold tracking-tight text-white">{snapshot.hostname}</h2>
+        <button
+          ref={trigger}
+          type="button"
+          aria-label="Thông tin chi tiết máy chủ"
+          aria-expanded={open}
+          aria-controls={open ? panelId : undefined}
+          onClick={() => setOpen(!open)}
+          className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-slate-400 hover:bg-slate-800 hover:text-cyan-300 aria-expanded:bg-cyan-400/10 aria-expanded:text-cyan-300 focus-visible:outline-2 focus-visible:outline-cyan-400"
+        >
+          <CircleAlert className="size-4" aria-hidden="true" />
+        </button>
+      </div>
+      <p className="ml-4 truncate text-xs text-slate-400">
+        {[snapshot.platform, formatUptime(snapshot.uptimeSec)].filter(Boolean).join(' · ')}
+      </p>
+
+      {open && (
+        <section
+          id={panelId}
+          aria-labelledby={headingId}
+          className="absolute left-0 top-full z-20 mt-2 max-h-[min(32rem,65dvh)] w-[min(24rem,calc(100vw-3.5rem))] overflow-y-auto overscroll-contain rounded-xl border border-slate-700 bg-slate-900 p-3.5 shadow-xl shadow-black/50"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h3 id={headingId} className="text-sm font-semibold text-white">Thông tin máy chủ</h3>
+            <button
+              type="button"
+              aria-label="Đóng thông tin máy chủ"
+              onClick={() => {
+                setOpen(false);
+                trigger.current?.focus();
+              }}
+              className="grid size-7 cursor-pointer place-items-center rounded-md text-slate-400 hover:bg-slate-800 hover:text-white focus-visible:outline-2 focus-visible:outline-cyan-400"
+            >
+              <X className="size-4" aria-hidden="true" />
+            </button>
+          </div>
+          <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-xs">
+            {details.map(([label, value]) => (
+              <React.Fragment key={label}>
+                <dt className="text-slate-400">{label}</dt>
+                <dd className="wrap-break-word text-slate-200">{value}</dd>
+              </React.Fragment>
+            ))}
+          </dl>
+          <div className="mt-3 border-t border-slate-800 pt-3">
+            <h4 className="flex items-center gap-2 text-xs font-semibold text-white">
+              <MemoryStick className="size-4 text-cyan-400" aria-hidden="true" />
+              Bộ nhớ RAM
+            </h4>
+            <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-xs text-slate-200">
+              <dt className="text-slate-400">Loại RAM</dt>
+              <dd>{memory?.types?.join(' / ') || 'Không đọc được từ máy chủ'}</dd>
+              <dt className="text-slate-400">Đang dùng / Tổng</dt>
+              <dd>{snapshot.memTotal > 0 ? `${formatBytes(snapshot.memUsed)} / ${formatBytes(snapshot.memTotal)}` : '—'}</dd>
+              <dt className="text-slate-400">Còn khả dụng</dt>
+              <dd className="font-semibold text-emerald-400">{snapshot.memTotal > 0 ? formatBytes(snapshot.memAvailable) : '—'}</dd>
+              <dt className="text-slate-400">Khe trống theo BIOS</dt>
+              <dd>{memory?.emptySlots !== undefined ? `${memory.emptySlots} / ${memory.reportedSlots}` : 'Không xác định'}</dd>
+              <dt className="text-slate-400">RAM tối đa theo BIOS</dt>
+              <dd>{maxCapacity ? formatBytes(maxCapacity) : 'Không xác định'}</dd>
+              {extraCapacity !== undefined && (
+                <>
+                  <dt className="text-slate-400">Dư địa theo BIOS</dt>
+                  <dd>{formatBytes(extraCapacity)}</dd>
+                </>
+              )}
+            </dl>
+            {memory?.reportedSlots !== undefined && (
+              <p className="mt-2 text-[11px] text-slate-500">BIOS có thể tính cả RAM hàn trên bo mạch.</p>
+            )}
+          </div>
+          <div className="mt-3 border-t border-slate-800 pt-3">
+            <h4 className="flex items-center gap-2 text-xs font-semibold text-white">
+              <HardDrive className="size-4 text-cyan-400" aria-hidden="true" />
+              Lưu trữ
+            </h4>
+            {snapshot.drives?.length ? (
+              <ul className="mt-2 space-y-1.5 text-xs">
+                {snapshot.drives.map((drive) => (
+                  <li key={drive.name} className="wrap-break-word text-slate-400">
+                    <span className="font-medium text-slate-200">{drive.model || drive.name}</span>
+                    {' · '}{[drive.model && drive.name, drive.type, formatBytes(drive.capacity)].filter(Boolean).join(' · ')}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mt-2 text-xs text-slate-400">Không đọc được thông tin ổ đĩa.</p>
+            )}
+            {!!snapshot.disks?.length && (
+              <ul aria-label="Dung lượng các phân vùng đã gắn" className="mt-2 space-y-1.5 text-xs">
+                {snapshot.disks.map((disk) => (
+                  <li key={disk.mountpoint} className="wrap-break-word text-slate-400">
+                    <span className="font-mono text-slate-200">{disk.mountpoint}</span>
+                    {' · '}{disk.fstype} · Dùng {formatBytes(disk.used)} / {formatBytes(disk.total)}
+                    {' · '}<span className="text-emerald-400">Trống {formatBytes(disk.free)}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </section>
+      )}
+    </div>
+  );
 }
 
 export const OverviewView: React.FC<Props> = ({
@@ -134,24 +293,8 @@ export const OverviewView: React.FC<Props> = ({
       )}
 
       {/* Host Summary Banner */}
-      <div className="bg-gradient-to-r from-slate-900 via-slate-900/95 to-cyan-950/30 border border-slate-800 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
-            <h2 className="text-lg font-bold text-white tracking-tight">{snapshot.hostname}</h2>
-            <span className="text-xs px-2.5 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-slate-300 font-mono">
-              {snapshot.platform} • {snapshot.kernel}
-            </span>
-          </div>
-          <p className="text-xs text-slate-400 mt-1.5">
-            {snapshot.cpuModel} ({snapshot.cpuCores} luồng @ {Math.round(snapshot.cpuMhz)} MHz) • Uptime:{' '}
-            <span className="text-slate-200 font-medium">{formatUptime(snapshot.uptimeSec)}</span> • Tiến trình:{' '}
-            <span className="text-slate-200 font-medium">{snapshot.processCount}</span> • Nguồn điện:{' '}
-            <span className={snapshot.power.acOnline ? 'text-emerald-400 font-medium' : 'text-rose-400 font-medium'}>
-              {snapshot.power.acOnline ? 'AC Mains (Đang cắm sạc)' : 'Đang dùng Pin'}
-            </span>
-          </p>
-        </div>
+      <div className="bg-gradient-to-r from-slate-900 via-slate-900/95 to-cyan-950/30 border border-slate-800 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
+        <HostInfo snapshot={snapshot} />
 
         <div className="flex flex-wrap items-center gap-2.5">
           <button
