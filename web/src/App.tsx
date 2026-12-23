@@ -172,6 +172,8 @@ export function App() {
   const [tunnelsHealthy, setTunnelsHealthy] = useState(0);
   const [agents, setAgents] = useState<AgentStatus[]>([]);
   const [topProcesses, setTopProcesses] = useState<ProcessInfo[]>([]);
+  const [topMemProcesses, setTopMemProcesses] = useState<ProcessInfo[]>([]);
+  const [processFocus, setProcessFocus] = useState<{ sort: 'cpu' | 'mem'; pids: number[]; seq: number } | null>(null);
 
   // Cross-tab context (jump directly to Terminal or File Browser at a specific project directory)
   const [terminalCwd, setTerminalCwd] = useState('/home/tdat/src');
@@ -221,6 +223,7 @@ export function App() {
       setTunnelsHealthy(res.tunnelsHealthy || 0);
       setAgents(res.agents || []);
       setTopProcesses(res.topProcesses || []);
+      setTopMemProcesses(res.topMemProcesses || []);
     } catch (e) {
       console.error(e);
     }
@@ -681,7 +684,12 @@ export function App() {
               tunnelsHealthy={tunnelsHealthy}
               agents={agents}
               topProcesses={topProcesses}
+              topMemProcesses={topMemProcesses}
               onNavigate={(t) => navigateTab(t as TabKey)}
+              onInspectProcess={(opts) => {
+                setProcessFocus({ ...opts, seq: Date.now() });
+                navigateTab('processes');
+              }}
             />
           </div>
         )}
@@ -715,7 +723,7 @@ export function App() {
 
         {visitedTabs.has('processes') && (
           <div className={activeTab === 'processes' ? 'block' : 'hidden'}>
-            <ProcessesServicesView />
+            <ProcessesServicesView focusRequest={processFocus} />
           </div>
         )}
 

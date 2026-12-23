@@ -794,19 +794,21 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	topProcs := s.procMgr.List("", "cpu", 8)
+	topMemProcs := s.procMgr.List("", "mem", 6)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"snapshot":       snap,
-		"history":        hist,
-		"dockerStatus":   dStatus,
-		"portSummary":    portSum,
-		"apps":           appList,
-		"appsTotal":      len(appList),
-		"appsRunning":    runningApps,
-		"tunnelsTotal":   filteredTunnels,
-		"tunnelsHealthy": healthyTunnels,
-		"agents":         tunOv.Agents,
-		"topProcesses":   topProcs,
+		"snapshot":        snap,
+		"history":         hist,
+		"dockerStatus":    dStatus,
+		"portSummary":     portSum,
+		"apps":            appList,
+		"appsTotal":       len(appList),
+		"appsRunning":     runningApps,
+		"tunnelsTotal":    filteredTunnels,
+		"tunnelsHealthy":  healthyTunnels,
+		"agents":          tunOv.Agents,
+		"topProcesses":    topProcs,
+		"topMemProcesses": topMemProcs,
 	})
 }
 

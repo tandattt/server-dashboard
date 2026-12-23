@@ -17,7 +17,11 @@ import { ProcessInfo, ServiceUnit } from '../types';
 import { apiFetch, formatBytes, formatUptime } from '../api';
 import { useFeedback } from './Feedback';
 
-export const ProcessesServicesView: React.FC = () => {
+interface ProcessesProps {
+  focusRequest?: { sort: 'cpu' | 'mem'; pids: number[]; seq: number } | null;
+}
+
+export const ProcessesServicesView: React.FC<ProcessesProps> = ({ focusRequest }) => {
   const { toast, confirmDialog } = useFeedback();
   const [subTab, setSubTab] = useState<'processes' | 'services'>('processes');
 
@@ -26,6 +30,9 @@ export const ProcessesServicesView: React.FC = () => {
   const [procSearch, setProcSearch] = useState('');
   const [procSort, setProcSort] = useState<'cpu' | 'mem' | 'pid' | 'uptime'>('cpu');
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [highlightMode, setHighlightMode] = useState<'cpu' | 'mem' | null>(null);
+  const [highlightPids, setHighlightPids] = useState<number[]>([]);
+  const procFrameRef = React.useRef<HTMLDivElement | null>(null);
 
   // Services state
   const [services, setServices] = useState<ServiceUnit[]>([]);
@@ -77,6 +84,33 @@ export const ProcessesServicesView: React.FC = () => {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (!focusRequest) return;
+    setSubTab('processes');
+    setProcSort(focusRequest.sort);
+    setProcSearch('');
+    setHighlightMode(focusRequest.sort);
+    setHighlightPids(focusRequest.pids || []);
+
+    const timer = window.setTimeout(() => {
+      setHighlightMode(null);
+      setHighlightPids([]);
+    }, 6000);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [focusRequest?.seq]);
+
+  useEffect(() => {
+    if (highlightPids.length === 0 || subTab !== 'processes') return;
+    const firstPid = highlightPids[0];
+    const row = procFrameRef.current?.querySelector(`tr[data-pid="${firstPid}"]`);
+    if (row) {
+      row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [highlightPids, processes, subTab]);
 
   useEffect(() => {
     if (subTab === 'processes') {
@@ -214,7 +248,10 @@ export const ProcessesServicesView: React.FC = () => {
       </div>
 
       {subTab === 'processes' ? (
-        <div className="bg-slate-900/75 border border-slate-800 rounded-2xl p-4 space-y-3">
+        <div
+          ref={procFrameRef}
+          className="bg-slate-900/75 border border-slate-800 rounded-2xl p-4 space-y-3"
+        >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="relative">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -274,8 +311,20 @@ export const ProcessesServicesView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
-                {processes.map((p) => (
-                  <tr key={p.pid} className="hover:bg-slate-800/30">
+                {processes.map((p) => {
+                  const isFocused = highlightPids.includes(p.pid);
+                  return (
+                  <tr
+                    key={p.pid}
+                    data-pid={p.pid}
+                    className={`transition-colors duration-300 ${
+                      isFocused
+                        ? highlightMode === 'mem'
+                          ? 'bg-emerald-500/20 ring-2 ring-inset ring-emerald-400/85'
+                          : 'bg-cyan-500/20 ring-2 ring-inset ring-cyan-400/85'
+                        : 'hover:bg-slate-800/30'
+                    }`}
+                  >
                     <td className="py-2 font-mono text-slate-400">{p.pid}</td>
                     <td className="py-2 text-slate-300">{p.user}</td>
                     <td className="py-2 font-semibold text-white">{p.name}</td>
@@ -315,7 +364,8 @@ export const ProcessesServicesView: React.FC = () => {
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

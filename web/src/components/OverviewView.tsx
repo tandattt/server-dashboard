@@ -12,6 +12,9 @@ import {
   Check,
   ExternalLink,
   Cpu,
+  Flame,
+  ArrowRight,
+  MemoryStick,
 } from 'lucide-react';
 import {
   Snapshot,
@@ -35,7 +38,9 @@ interface Props {
   tunnelsHealthy: number;
   agents: AgentStatus[];
   topProcesses: ProcessInfo[];
+  topMemProcesses?: ProcessInfo[];
   onNavigate: (tab: string) => void;
+  onInspectProcess?: (opts: { sort: 'cpu' | 'mem'; pids: number[] }) => void;
 }
 
 export const OverviewView: React.FC<Props> = ({
@@ -48,7 +53,9 @@ export const OverviewView: React.FC<Props> = ({
   tunnelsHealthy,
   agents,
   topProcesses,
+  topMemProcesses,
   onNavigate,
+  onInspectProcess,
 }) => {
   const [copiedFix, setCopiedFix] = React.useState(false);
 
@@ -61,6 +68,23 @@ export const OverviewView: React.FC<Props> = ({
   }
 
   const runningApps = apps.filter((a) => a.status === 'running' || a.status === 'partial');
+  const peakCorePct = snapshot.perCore?.length ? Math.max(...snapshot.perCore) : snapshot.cpuPercent;
+  const isCpuHeavy = snapshot.cpuPercent >= 70 || peakCorePct >= 85;
+  const isMemHeavy = snapshot.memPercent >= 78;
+  const topCpuList = [...(topProcesses || [])]
+    .sort((a, b) => b.cpuPercent - a.cpuPercent)
+    .slice(0, 3);
+  const topMemList = [...(topMemProcesses?.length ? topMemProcesses : topProcesses || [])]
+    .sort((a, b) => b.rssBytes - a.rssBytes)
+    .slice(0, 3);
+
+  const jumpToProcesses = (sort: 'cpu' | 'mem', pids: number[]) => {
+    if (onInspectProcess) {
+      onInspectProcess({ sort, pids });
+    } else {
+      onNavigate('processes');
+    }
+  };
 
   const copyFix = (cmd: string) => {
     navigator.clipboard.writeText(cmd);
@@ -234,14 +258,146 @@ export const OverviewView: React.FC<Props> = ({
       {/* Per-core CPU Matrix + Storage + Agents */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {/* 8-Core CPU Matrix */}
-        <div className="bg-slate-900/75 border border-slate-800/90 rounded-2xl p-4">
-          <div className="flex items-center justify-between mb-3">
+        <div className="bg-slate-900/75 border border-slate-800/90 rounded-2xl p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
               <Cpu className="w-4 h-4 text-cyan-400" />
               <span>Chi tiết từng luồng CPU ({snapshot.perCore?.length || 0} Threads)</span>
             </h3>
             <span className="text-xs font-mono text-slate-400">{snapshot.cpuPercent}% Avg</span>
           </div>
+
+          {/* Top CPU & Top RAM Consumers Split Box */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {/* Left Half: Top CPU */}
+            <div
+              className={`rounded-xl border p-2.5 space-y-2 transition ${
+                isCpuHeavy
+                  ? 'bg-rose-500/10 border-rose-500/35'
+                  : 'bg-slate-950/75 border-slate-800/80'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold min-w-0">
+                  <Flame
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      isCpuHeavy ? 'text-rose-400 animate-pulse' : 'text-amber-400'
+                    }`}
+                  />
+                  <span className={`truncate ${isCpuHeavy ? 'text-rose-200' : 'text-slate-300'}`}>
+                    {isCpuHeavy ? 'Đang làm nặng CPU' : 'Chiếm CPU nhất'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => jumpToProcesses('cpu', topCpuList.map((p) => p.pid))}
+                  className="inline-flex items-center gap-0.5 text-[11px] font-medium text-cyan-400 hover:text-cyan-300 hover:underline cursor-pointer shrink-0"
+                >
+                  <span>Chi tiết</span>
+                  <ArrowRight className="w-3 h-3" />
+                </button>
+              </div>
+
+              {topCpuList.length > 0 ? (
+                <div className="space-y-1">
+                  {topCpuList.map((proc) => (
+                    <button
+                      key={proc.pid}
+                      type="button"
+                      onClick={() => jumpToProcesses('cpu', [proc.pid])}
+                      title={`${proc.name} (PID ${proc.pid}) • ${proc.command || ''}`}
+                      className="w-full flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg bg-slate-900/80 hover:bg-slate-800/90 border border-slate-800/70 text-left text-xs transition cursor-pointer"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="font-mono font-semibold text-[11px] text-slate-100 truncate">
+                          {proc.name}
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-500">PID {proc.pid}</div>
+                      </div>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold shrink-0 ${
+                          proc.cpuPercent >= 50
+                            ? 'bg-rose-500/20 text-rose-300'
+                            : proc.cpuPercent >= 20
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : 'bg-cyan-500/15 text-cyan-300'
+                        }`}
+                      >
+                        {proc.cpuPercent.toFixed(1)}%
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-[11px] text-slate-500 px-1">CPU đang rảnh.</div>
+              )}
+            </div>
+
+            {/* Right Half: Top RAM */}
+            <div
+              className={`rounded-xl border p-2.5 space-y-2 transition ${
+                isMemHeavy
+                  ? 'bg-amber-500/10 border-amber-500/35'
+                  : 'bg-slate-950/75 border-slate-800/80'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold min-w-0">
+                  <MemoryStick
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      isMemHeavy ? 'text-amber-400 animate-pulse' : 'text-emerald-400'
+                    }`}
+                  />
+                  <span className={`truncate ${isMemHeavy ? 'text-amber-200' : 'text-slate-300'}`}>
+                    {isMemHeavy ? 'Đang làm đầy RAM' : 'Chiếm RAM nhất'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => jumpToProcesses('mem', topMemList.map((p) => p.pid))}
+                  className="inline-flex items-center gap-0.5 text-[11px] font-medium text-emerald-400 hover:text-emerald-300 hover:underline cursor-pointer shrink-0"
+                >
+                  <span>Chi tiết</span>
+                  <ArrowRight className="w-3 h-3" />
+                </button>
+              </div>
+
+              {topMemList.length > 0 ? (
+                <div className="space-y-1">
+                  {topMemList.map((proc) => (
+                    <button
+                      key={proc.pid}
+                      type="button"
+                      onClick={() => jumpToProcesses('mem', [proc.pid])}
+                      title={`${proc.name} (PID ${proc.pid}) • ${formatBytes(proc.rssBytes)} (${proc.memPercent.toFixed(1)}%) • ${proc.command || ''}`}
+                      className="w-full flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg bg-slate-900/80 hover:bg-slate-800/90 border border-slate-800/70 text-left text-xs transition cursor-pointer"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="font-mono font-semibold text-[11px] text-slate-100 truncate">
+                          {proc.name}
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-500">PID {proc.pid}</div>
+                      </div>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold shrink-0 ${
+                          proc.memPercent >= 20
+                            ? 'bg-rose-500/20 text-rose-300'
+                            : proc.memPercent >= 10
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : 'bg-emerald-500/15 text-emerald-300'
+                        }`}
+                      >
+                        {formatBytes(proc.rssBytes)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-[11px] text-slate-500 px-1">Chưa có dữ liệu RAM.</div>
+              )}
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 gap-2.5">
             {snapshot.perCore?.map((pct, idx) => (
               <div key={idx} className="bg-slate-950/70 border border-slate-800/80 rounded-xl p-2.5">
