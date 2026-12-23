@@ -186,15 +186,28 @@ export function App() {
       return false;
     }
   });
+  const [displayAvailable, setDisplayAvailable] = useState<boolean>(true);
+  const [displayReason, setDisplayReason] = useState<string>('');
 
   // Verify HttpOnly session cookie on initial page load
   useEffect(() => {
-    apiFetch<{ username: string; role?: string; permissions?: string[]; isDefaultPassword?: boolean }>('/api/auth/me')
+    apiFetch<{
+      username: string;
+      role?: string;
+      permissions?: string[];
+      isDefaultPassword?: boolean;
+      displayAvailable?: boolean;
+      displayReason?: string;
+    }>('/api/auth/me')
       .then((r) => {
         setUsername(r.username);
         setUserRole(r.role || 'custom');
         setUserPerms(r.permissions || []);
         setIsDefaultPass(!!r.isDefaultPassword);
+        if (typeof r.displayAvailable === 'boolean') {
+          setDisplayAvailable(r.displayAvailable);
+          setDisplayReason(r.displayReason || '');
+        }
         setAuthed(true);
       })
       .catch(() => {
@@ -416,7 +429,15 @@ export function App() {
     );
   }
 
-  const allNavItems: { id: TabKey; label: string; icon: React.ReactNode; badge?: string | number; perm?: string }[] = [
+  const allNavItems: {
+    id: TabKey;
+    label: string;
+    icon: React.ReactNode;
+    badge?: string | number;
+    perm?: string;
+    locked?: boolean;
+    lockReason?: string;
+  }[] = [
     { id: 'overview', label: 'Tổng quan Server', icon: <LayoutDashboard className="w-4 h-4" />, perm: 'overview.view' },
     { id: 'apps', label: 'Hệ sinh thái Ứng dụng', icon: <Layers className="w-4 h-4" />, badge: apps.length || undefined, perm: 'apps.view' },
     { id: 'docker', label: 'Docker Containers', icon: <Box className="w-4 h-4" />, badge: dockerStatus?.available ? dockerStatus.running : undefined, perm: 'docker.view' },
@@ -440,8 +461,10 @@ export function App() {
       id: 'screen',
       label: 'Stream Màn Hình',
       icon: <Monitor className="w-4 h-4" />,
-      badge: screenEnabled ? 'ON' : 'OFF',
+      badge: displayAvailable ? (screenEnabled ? 'ON' : 'OFF') : undefined,
       perm: 'screen.view',
+      locked: !displayAvailable,
+      lockReason: displayReason || 'Máy chủ hiện không phát hiện màn hình kết nối',
     },
     { id: 'settings', label: 'Bảo mật & Audit Log', icon: <Shield className="w-4 h-4" /> },
     { id: 'users', label: 'Quản lý Tài khoản', icon: <Users className="w-4 h-4" />, perm: 'users.manage' },
@@ -512,25 +535,45 @@ export function App() {
                 {navItems.map((item) => {
                   const active = activeTab === item.id;
                   return (
-                    <button
-                      key={item.id}
-                      onClick={() => navigateTab(item.id)}
-                      className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium transition cursor-pointer ${
-                        active
-                          ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
-                          : 'text-slate-300 hover:text-white hover:bg-slate-800/60 border border-transparent'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2.5">
-                        {item.icon}
-                        <span>{item.label}</span>
-                      </div>
-                      {item.badge !== undefined && (
-                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-slate-800 text-slate-300">
-                          {item.badge}
-                        </span>
+                    <div key={item.id} className="relative group">
+                      <button
+                        type="button"
+                        disabled={item.locked}
+                        onClick={() => {
+                          if (!item.locked) navigateTab(item.id);
+                        }}
+                        title={item.locked ? item.lockReason : undefined}
+                        className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium transition ${
+                          item.locked
+                            ? 'opacity-45 cursor-not-allowed text-slate-400 border border-slate-800/60 bg-slate-900/40'
+                            : active
+                            ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 cursor-pointer'
+                            : 'text-slate-300 hover:text-white hover:bg-slate-800/60 border border-transparent cursor-pointer'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5">
+                          {item.icon}
+                          <span>{item.label}</span>
+                        </div>
+                        {item.locked ? (
+                          <Lock className="w-3.5 h-3.5 text-amber-400/90 shrink-0" />
+                        ) : item.badge !== undefined ? (
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-slate-800 text-slate-300">
+                            {item.badge}
+                          </span>
+                        ) : null}
+                      </button>
+                      {item.locked && item.lockReason && (
+                        <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute left-1 right-1 bottom-full mb-1.5 z-50 px-2.5 py-2 rounded-xl bg-slate-950 border border-amber-500/40 shadow-2xl text-[11px] text-amber-200 leading-snug">
+                          <div className="font-semibold text-amber-300 mb-0.5 flex items-center gap-1">
+                            <Lock className="w-3 h-3 shrink-0" />
+                            <span>Tính năng đang khóa</span>
+                          </div>
+                          <div>{item.lockReason}</div>
+                          <div className="w-2.5 h-2.5 bg-slate-950 border-r border-b border-amber-500/40 rotate-45 absolute left-6 -bottom-1.5" />
+                        </div>
                       )}
-                    </button>
+                    </div>
                   );
                 })}
               </nav>
@@ -598,25 +641,45 @@ export function App() {
             {navItems.map((item) => {
               const active = activeTab === item.id;
               return (
-                <button
-                  key={item.id}
-                  onClick={() => navigateTab(item.id)}
-                  className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium transition cursor-pointer shrink-0 md:shrink ${
-                    active
-                      ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
-                      : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 border border-transparent'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    {item.icon}
-                    <span>{item.label}</span>
-                  </div>
-                  {item.badge !== undefined && (
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-slate-800 text-slate-300">
-                      {item.badge}
-                    </span>
+                <div key={item.id} className="relative group shrink-0 md:shrink">
+                  <button
+                    type="button"
+                    disabled={item.locked}
+                    onClick={() => {
+                      if (!item.locked) navigateTab(item.id);
+                    }}
+                    title={item.locked ? item.lockReason : undefined}
+                    className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium transition ${
+                      item.locked
+                        ? 'opacity-45 cursor-not-allowed text-slate-400 border border-slate-800/60 bg-slate-900/40'
+                        : active
+                        ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 cursor-pointer'
+                        : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 border border-transparent cursor-pointer'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5">
+                      {item.icon}
+                      <span>{item.label}</span>
+                    </div>
+                    {item.locked ? (
+                      <Lock className="w-3.5 h-3.5 text-amber-400/90 shrink-0" />
+                    ) : item.badge !== undefined ? (
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-slate-800 text-slate-300">
+                        {item.badge}
+                      </span>
+                    ) : null}
+                  </button>
+                  {item.locked && item.lockReason && (
+                    <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute left-1 right-1 bottom-full mb-1.5 z-50 px-2.5 py-2 rounded-xl bg-slate-950 border border-amber-500/40 shadow-2xl text-[11px] text-amber-200 leading-snug">
+                      <div className="font-semibold text-amber-300 mb-0.5 flex items-center gap-1">
+                        <Lock className="w-3 h-3 shrink-0" />
+                        <span>Tính năng đang khóa</span>
+                      </div>
+                      <div>{item.lockReason}</div>
+                      <div className="w-2.5 h-2.5 bg-slate-950 border-r border-b border-amber-500/40 rotate-45 absolute left-6 -bottom-1.5" />
+                    </div>
                   )}
-                </button>
+                </div>
               );
             })}
           </nav>
@@ -745,7 +808,7 @@ export function App() {
           </div>
         )}
 
-        {visitedTabs.has('screen') && hasPerm('screen.view') && (
+        {visitedTabs.has('screen') && hasPerm('screen.view') && displayAvailable && (
           <div className={activeTab === 'screen' ? 'h-full min-h-0 flex flex-col' : 'hidden'}>
             <ScreenStreamView
               isActive={activeTab === 'screen'}

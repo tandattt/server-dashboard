@@ -534,14 +534,74 @@ func (m *Manager) SendCommand(rawJSON []byte) error {
 	return err
 }
 
+// CheckDisplayAvailability checks whether the host has an active graphical display
+// (Wayland/X11 session and, if DRM connectors exist, at least one connected monitor).
+func CheckDisplayAvailability() (bool, string) {
+	hasWayland := false
+	if euid := os.Geteuid(); euid != 0 {
+		runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
+		if runtimeDir == "" {
+			runtimeDir = fmt.Sprintf("/run/user/%d", euid)
+		}
+		if matches, _ := filepath.Glob(filepath.Join(runtimeDir, "wayland-*")); len(matches) > 0 {
+			for _, m := range matches {
+				if !strings.HasSuffix(m, ".lock") {
+					hasWayland = true
+					break
+				}
+			}
+		}
+	} else {
+		if matches, _ := filepath.Glob("/run/user/*/wayland-*"); len(matches) > 0 {
+			for _, m := range matches {
+				if !strings.HasSuffix(m, ".lock") {
+					hasWayland = true
+					break
+				}
+			}
+		}
+	}
+
+	hasX11 := false
+	if matches, _ := filepath.Glob("/tmp/.X11-unix/X*"); len(matches) > 0 {
+		hasX11 = true
+	}
+
+	if !hasWayland && !hasX11 {
+		return false, "Máy chủ không có giao diện đồ họa (Headless — không phát hiện phiên Wayland hay X11)"
+	}
+
+	// If physical DRM connectors exist on the host, ensure at least one display is connected.
+	drmStatuses, _ := filepath.Glob("/sys/class/drm/card*-*/status")
+	if len(drmStatuses) > 0 {
+		anyConnected := false
+		for _, p := range drmStatuses {
+			if raw, err := os.ReadFile(p); err == nil {
+				if strings.EqualFold(strings.TrimSpace(string(raw)), "connected") {
+					anyConnected = true
+					break
+				}
+			}
+		}
+		if !anyConnected {
+			return false, "Không phát hiện màn hình nào đang kết nối (tất cả cổng HDMI / DP / eDP đều đang ngắt)"
+		}
+	}
+
+	return true, ""
+}
+
 func (m *Manager) Status() map[string]any {
+	avail, reason := CheckDisplayAvailability()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return map[string]any{
-		"running":   m.running,
-		"viewers":   len(m.subs),
-		"meta":      m.latestMeta,
-		"lastError": m.lastErr,
+		"running":          m.running,
+		"viewers":          len(m.subs),
+		"meta":             m.latestMeta,
+		"lastError":        m.lastErr,
+		"displayAvailable": avail,
+		"displayReason":    reason,
 	}
 }
 

@@ -412,6 +412,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	uv, _ := s.cfg.GetUserView(uname)
 	snap := s.collector.Latest()
 	dStatus := s.dockerCli.Status()
+	displayAvail, displayReason := screen.CheckDisplayAvailability()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"username":          uv.Username,
 		"displayName":       uv.DisplayName,
@@ -422,6 +423,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		"currentUser":       snap.CurrentUser,
 		"hostname":          snap.Hostname,
 		"dockerStatus":      dStatus,
+		"displayAvailable":  displayAvail,
+		"displayReason":     displayReason,
 		"isDefaultPassword": uv.Role == "admin" && s.cfg.IsDefaultPassword(),
 	})
 }
