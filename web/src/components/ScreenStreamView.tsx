@@ -557,6 +557,9 @@ export const ScreenStreamView: React.FC<Props> = ({ isActive = true, canControl 
         const buf: ArrayBuffer = ev.data;
         frameCountRef.current += 1;
         byteCountRef.current += buf.byteLength;
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send('{"type":"ack"}');
+        }
         const blob = new Blob([buf], { type: 'image/jpeg' });
         renderBlob(blob);
       };

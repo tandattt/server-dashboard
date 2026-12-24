@@ -729,8 +729,13 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, canControl boo
 	if len(initMeta) > 0 {
 		_ = writeWS(websocket.TextMessage, initMeta)
 	}
+
+	ackCh := make(chan struct{}, 8)
+	inFlight := 0
 	if len(initFrame) > 0 {
-		_ = writeWS(websocket.BinaryMessage, initFrame)
+		if writeWS(websocket.BinaryMessage, initFrame) == nil {
+			inFlight = 1
+		}
 	}
 
 	done := make(chan struct{})
@@ -751,6 +756,13 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, canControl boo
 			if json.Unmarshal(data, &peek) != nil || peek.Type == "" {
 				continue
 			}
+			if peek.Type == "ack" {
+				select {
+				case ackCh <- struct{}{}:
+				default:
+				}
+				continue
+			}
 			if peek.Type == "ping" {
 				pong, _ := json.Marshal(map[string]any{"type": "pong", "ts": peek.TS})
 				_ = writeWS(websocket.TextMessage, pong)
@@ -763,17 +775,49 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, canControl boo
 		}
 	}()
 
+	// Backpressure: allow at most 2 frames in-flight so slow/double-hop tunnels (e.g. Center -> Cloudflare)
+	// never accumulate seconds of bufferbloat. Stale frames are dropped in sub.frameCh while waiting for ACK.
+	const maxInFlight = 2
+	fallback := time.NewTimer(time.Hour)
+	if !fallback.Stop() {
+		select {
+		case <-fallback.C:
+		default:
+		}
+	}
+	defer fallback.Stop()
+
 	for {
+		var frameCh <-chan []byte
+		if inFlight < maxInFlight {
+			frameCh = sub.frameCh
+		}
 		select {
 		case <-done:
 			return
+		case <-ackCh:
+			if inFlight > 0 {
+				inFlight--
+			}
+		case <-fallback.C:
+			inFlight = 0
 		case ev := <-sub.eventCh:
 			if err := writeWS(websocket.TextMessage, ev); err != nil {
 				return
 			}
-		case frame := <-sub.frameCh:
+		case frame := <-frameCh:
 			if err := writeWS(websocket.BinaryMessage, frame); err != nil {
 				return
+			}
+			inFlight++
+			if inFlight >= maxInFlight {
+				if !fallback.Stop() {
+					select {
+					case <-fallback.C:
+					default:
+					}
+				}
+				fallback.Reset(1500 * time.Millisecond)
 			}
 		}
 	}
