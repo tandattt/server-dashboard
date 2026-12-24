@@ -52,7 +52,7 @@ type linkConfig struct {
 }
 
 func NewCenter(dir string) *Store {
-	return &Store{dir: dir, peers: make(map[string]*peer), last: make(map[string]card)}
+	return &Store{dir: dir, peers: make(map[string]*peer), last: make(map[string]card), hardware: make(map[string]hardwareEntry)}
 }
 
 func (store *Store) Start(dir string, handler http.Handler, sample func() Summary) {
@@ -207,9 +207,11 @@ func (store *Store) Accept(w http.ResponseWriter, r *http.Request) {
 	store.mu.Lock()
 	entries, err := loadMachines(store.dir, string(owner))
 	valid := false
+	var matched machine
 	for _, m := range entries {
 		if m.ID == id && subtle.ConstantTimeCompare(m.Key, hash[:]) == 1 {
 			valid = true
+			matched = m
 		}
 	}
 	if err != nil || !valid || store.peers[id] != nil {
@@ -222,6 +224,8 @@ func (store *Store) Accept(w http.ResponseWriter, r *http.Request) {
 	p := &peer{lifetime: lifetime, stop: cancel}
 	store.peers[id] = p
 	store.mu.Unlock()
+	linkCtx, cancelLink := context.WithCancel(p.lifetime)
+	defer cancelLink()
 	defer func() {
 		store.mu.Lock()
 		defer store.mu.Unlock()
@@ -275,6 +279,7 @@ func (store *Store) Accept(w http.ResponseWriter, r *http.Request) {
 		if p.mux == nil {
 			p.mux = mux
 			p.transport = transport
+			go store.refreshHardware(linkCtx, id, matched, hardwareSession(id), transport)
 		}
 		p.summary = sample
 		store.mu.Unlock()
@@ -300,7 +305,13 @@ func (store *Store) cards(actor string) ([]card, error) {
 		if p := store.peers[m.ID]; p != nil && p.mux != nil {
 			c = card{Summary: p.summary, Online: true}
 		}
-		c.ID, c.Name, c.Username = m.ID, m.Name, m.Username
+		name := strings.TrimSpace(m.Name)
+		if name == "" {
+			// The machine name is optional: use the hostname reported by the child once connected
+			// (or its cached summary while offline).
+			name = strings.TrimSpace(c.Hostname)
+		}
+		c.ID, c.Name, c.Username = m.ID, name, m.Username
 		cards = append(cards, c)
 	}
 	return cards, nil

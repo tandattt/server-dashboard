@@ -20,6 +20,10 @@ export function CenterLink() {
   }
 
   useEffect(() => {
+    update();
+  }, []);
+
+  useEffect(() => {
     if (!open) return;
     update();
     const timer = setInterval(() => update(), 5000);
@@ -27,9 +31,21 @@ export function CenterLink() {
   }, [open]);
 
   return <>
-    <button onClick={() => { setOpen(true); dialog.current?.showModal(); }}
-      className="flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2.5 text-xs font-medium text-cyan-300 hover:bg-cyan-500/10">
-      <Network size={16} /> Kết nối trung tâm
+    <button
+      type="button"
+      onClick={() => { setOpen(true); dialog.current?.showModal(); }}
+      title={status.connected ? `Đã kết nối trung tâm (${status.origin})` : status.origin ? `Đang kết nối trung tâm (${status.origin})` : 'Kết nối trung tâm'}
+      aria-label="Kết nối trung tâm"
+      className="relative p-1.5 rounded-lg text-cyan-300 hover:bg-cyan-500/15 hover:text-cyan-200 transition cursor-pointer"
+    >
+      <Network size={15} />
+      {status.origin && (
+        <span
+          className={`absolute top-1 right-1 w-1.5 h-1.5 rounded-full ${
+            status.connected ? 'bg-emerald-400' : 'bg-amber-400 animate-pulse'
+          }`}
+        />
+      )}
     </button>
     <dialog ref={dialog} onClose={() => setOpen(false)} aria-label="Kết nối trung tâm"
       className="m-auto w-[min(26rem,92vw)] rounded-2xl border border-slate-700 bg-slate-900 p-6 text-sm text-slate-100 backdrop:bg-black/70">

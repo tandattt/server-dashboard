@@ -106,6 +106,7 @@ func (s *Server) Handler() http.Handler {
 
 	// System & Live WebSocket
 	mux.HandleFunc("/api/system/overview", s.authMgr.RequirePerm(config.PermOverviewView, s.handleOverview))
+	mux.HandleFunc("/api/system/hardware", s.authMgr.RequirePerm(config.PermOverviewView, s.handleSystemHardware))
 	mux.HandleFunc("/api/ws/metrics", s.authMgr.Middleware(s.handleMetricsWS))
 
 	// Applications & Compose ecosystem
@@ -830,6 +831,19 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"agents":          tunOv.Agents,
 		"topProcesses":    topProcs,
 		"topMemProcesses": topMemProcs,
+	})
+}
+
+// handleSystemHardware returns the collector's cached snapshot (hardware details and current
+// metrics) without running the expensive port/tunnel/app scans used by the overview handler.
+// Centers poll this endpoint occasionally to keep their hardware info cache fresh.
+func (s *Server) handleSystemHardware(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"snapshot": s.collector.Latest(),
 	})
 }
 

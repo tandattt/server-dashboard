@@ -547,7 +547,6 @@ export function App() {
               </div>
 
               <nav className="p-2.5 space-y-1 flex-1 overflow-y-auto">
-                {!machineId && userRole === 'admin' && <CenterLink />}
                 {navItems.map((item) => {
                   const active = activeTab === item.id;
                   return (
@@ -622,16 +621,19 @@ export function App() {
                   )}
                   <span className="text-slate-300">{username}</span>
                 </div>
-                <button
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    handleLogout();
-                  }}
-                  className="flex items-center gap-1 text-rose-400 hover:text-rose-300 font-medium cursor-pointer"
-                >
-                  <LogOut className="w-3.5 h-3.5" />
-                  <span>Thoát</span>
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {!machineId && userRole === 'admin' && <CenterLink />}
+                  <button
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      handleLogout();
+                    }}
+                    className="flex items-center gap-1 text-rose-400 hover:text-rose-300 font-medium cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>Thoát</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -654,7 +656,6 @@ export function App() {
           </div>
 
           <nav className="p-2.5 space-y-1 flex md:flex-col overflow-x-auto md:overflow-y-auto flex-1 min-h-0">
-            {!machineId && userRole === 'admin' && <CenterLink />}
             {navItems.map((item) => {
               const active = activeTab === item.id;
               return (
@@ -732,14 +733,17 @@ export function App() {
               )}
               <span className="text-slate-400">{username}</span>
             </div>
-            <button
-              onClick={handleLogout}
-              className="flex items-center gap-1 text-slate-400 hover:text-rose-400 cursor-pointer"
-              title="Đăng xuất"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Thoát</span>
-            </button>
+            <div className="flex items-center gap-1.5">
+              {!machineId && userRole === 'admin' && <CenterLink />}
+              <button
+                onClick={handleLogout}
+                className="flex items-center gap-1 text-slate-400 hover:text-rose-400 cursor-pointer"
+                title="Đăng xuất"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Thoát</span>
+              </button>
+            </div>
           </div>
         </div>
       </aside>

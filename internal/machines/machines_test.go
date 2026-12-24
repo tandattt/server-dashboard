@@ -7,12 +7,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/hashicorp/yamux"
 	"server-dashboard/internal/auth"
 	"server-dashboard/internal/config"
 )
@@ -22,7 +24,6 @@ func TestMachineConnection(t *testing.T) {
 	manager := auth.New(&config.Config{DataDir: t.TempDir()})
 	browser := NewBrowser("windows")
 	remote := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
 		did, err := r.Cookie(auth.DeviceCookieName)
 		if err != nil || len(r.Cookies()) != 1 || !strings.HasPrefix(did.Value, "center-") {
 			t.Error("expected only the scoped device cookie")
@@ -33,13 +34,24 @@ func TestMachineConnection(t *testing.T) {
 			if json.NewDecoder(r.Body).Decode(&login) != nil || login.Password != "test-secret" {
 				t.Error("wrong credentials")
 			}
-			manager.RegisterSession(r, &auth.Claims{Username: "admin", JTI: did.Value, Expires: time.Now().Add(time.Hour).Unix()}, "remote-node", false)
+			if !strings.HasPrefix(did.Value, "center-sync-") {
+				manager.RegisterSession(r, &auth.Claims{Username: "admin", JTI: did.Value, Expires: time.Now().Add(time.Hour).Unix()}, "remote-node", false)
+			}
 			writeJSON(w, 200, map[string]any{"ok": true, "token": did.Value})
 			return
 		}
 		if r.Header.Get("Authorization") != "Bearer "+did.Value {
 			t.Error("wrong remote session")
 		}
+		if r.URL.Path == "/api/system/hardware" {
+			writeJSON(w, 200, map[string]any{"snapshot": map[string]any{
+				"hostname":       "test-server",
+				"cpuModel":       "Test CPU",
+				"memoryHardware": map[string]any{"types": []string{"DDR4"}},
+			}})
+			return
+		}
+		calls.Add(1)
 		if r.URL.Path == "/api/ws/metrics" {
 			up := websocket.Upgrader{}
 			c, err := up.Upgrade(w, r, nil)
@@ -110,6 +122,27 @@ func TestMachineConnection(t *testing.T) {
 		t.Fatalf("online state did not change to %v", online)
 	}
 	waitOnline(true)
+	waitHardware := func() hardwareEntry {
+		t.Helper()
+		for i := 0; i < 200; i++ {
+			w := call("GET", path+"/hardware", "alice", "")
+			var payload struct {
+				Snapshot  json.RawMessage
+				UpdatedAt int64
+				Pending   bool
+			}
+			if w.Code == 200 && json.Unmarshal(w.Body.Bytes(), &payload) == nil && !payload.Pending && len(payload.Snapshot) > 0 {
+				return hardwareEntry{Snapshot: payload.Snapshot, UpdatedAt: payload.UpdatedAt}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatal("hardware info was not prefetched proactively")
+		return hardwareEntry{}
+	}
+	hw := waitHardware()
+	if !strings.Contains(string(hw.Snapshot), "Test CPU") || hw.UpdatedAt == 0 {
+		t.Fatal("unexpected cached hardware", string(hw.Snapshot))
+	}
 	if calls.Load() != 0 {
 		t.Fatal("idle connection fetched dashboard")
 	}
@@ -148,8 +181,18 @@ func TestMachineConnection(t *testing.T) {
 		t.Fatal("child stuck")
 	}
 	waitOnline(false)
+	reloaded := NewCenter(dir)
+	req := httptest.NewRequest("GET", "/api/machines"+path+"/hardware", nil)
+	w := httptest.NewRecorder()
+	reloaded.Serve(w, req, "alice", NewBrowser("reload-test"))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "Test CPU") {
+		t.Fatal("hardware cache did not survive center restart", w.Body.String())
+	}
 	if w := call("DELETE", path, "alice", ""); w.Code != 200 {
 		t.Fatal(w.Body)
+	}
+	if _, err := os.Stat(filepath.Join(dir, entries[0].ID+".hardware.json")); !os.IsNotExist(err) {
+		t.Fatal("hardware cache was not removed with machine")
 	}
 	if w := call("GET", path+"/api/auth/me", "alice", ""); w.Code != 404 {
 		t.Fatal("deleted connection still active")
@@ -164,5 +207,37 @@ func TestMachineOrigin(t *testing.T) {
 	}
 	if machineOrigin("machine.example.org/") != "https://machine.example.org" {
 		t.Fatal("bare hostname")
+	}
+}
+
+func TestBlankMachineNameUsesHostname(t *testing.T) {
+	dir := t.TempDir()
+	store := NewCenter(dir)
+	req := httptest.NewRequest("POST", "/api/machines", strings.NewReader(`{"name":"  ","username":"admin","password":"secret"}`))
+	w := httptest.NewRecorder()
+	store.Serve(w, req, "alice", NewBrowser("test"))
+	if w.Code != 201 {
+		t.Fatal(w.Body)
+	}
+	entries, err := loadMachines(dir, "alice")
+	if err != nil || len(entries) != 1 || entries[0].Name != "" {
+		t.Fatal(entries, err)
+	}
+	id := entries[0].ID
+	cards, err := store.cards("alice")
+	if err != nil || len(cards) != 1 || cards[0].Name != "" {
+		t.Fatal(cards, err)
+	}
+
+	store.last[id] = card{Summary: Summary{Hostname: "child-host"}}
+	cards, _ = store.cards("alice")
+	if cards[0].Name != "child-host" {
+		t.Fatalf("offline fallback name = %q", cards[0].Name)
+	}
+
+	store.peers[id] = &peer{mux: new(yamux.Session), summary: Summary{Hostname: "live-host"}}
+	cards, _ = store.cards("alice")
+	if cards[0].Name != "live-host" {
+		t.Fatalf("online fallback name = %q", cards[0].Name)
 	}
 }

@@ -40,6 +40,7 @@ type Store struct {
 	dir       string
 	peers     map[string]*peer
 	last      map[string]card
+	hardware  map[string]hardwareEntry
 	handler   http.Handler
 	sample    func() Summary
 	cancel    context.CancelFunc
@@ -252,10 +253,11 @@ func (store *Store) Serve(w http.ResponseWriter, r *http.Request, actor string, 
 	var input machine
 	var secret string
 	if id == "" && r.Method == "POST" {
-		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&input) != nil || strings.TrimSpace(input.Name) == "" || input.Username == "" || input.Password == "" {
-			writeErr(w, 400, "Nhập tên máy và tài khoản NexusOps trên máy con.")
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&input) != nil || input.Username == "" || input.Password == "" {
+			writeErr(w, 400, "Nhập tài khoản và mật khẩu NexusOps trên máy con.")
 			return
 		}
+		input.Name = strings.TrimSpace(input.Name)
 		var randomID [16]byte
 		rand.Read(randomID[:])
 		secret = rand.Text()
@@ -282,6 +284,22 @@ func (store *Store) Serve(w http.ResponseWriter, r *http.Request, actor string, 
 		return
 	}
 	if endpoint != "" && index >= 0 {
+		if endpoint == "hardware" {
+			if r.Method != http.MethodGet {
+				store.mu.Unlock()
+				writeErr(w, http.StatusMethodNotAllowed, "Yêu cầu không hợp lệ.")
+				return
+			}
+			store.mu.Unlock()
+			entry, ok := store.cachedHardware(id)
+			payload := map[string]any{"pending": !ok}
+			if ok {
+				payload["snapshot"] = entry.Snapshot
+				payload["updatedAt"] = entry.UpdatedAt
+			}
+			writeJSON(w, http.StatusOK, payload)
+			return
+		}
 		peer := store.peers[id]
 		if peer == nil || peer.transport == nil {
 			store.mu.Unlock()
@@ -317,7 +335,9 @@ func (store *Store) Serve(w http.ResponseWriter, r *http.Request, actor string, 
 			delete(store.peers, id)
 		}
 		delete(store.last, id)
+		delete(store.hardware, id)
 		os.Remove(filepath.Join(store.dir, id+".last"))
+		os.Remove(filepath.Join(store.dir, id+".hardware.json"))
 		writeJSON(w, 200, map[string]bool{"ok": true})
 		return
 	}
@@ -337,18 +357,11 @@ func (m machine) forward(w http.ResponseWriter, r *http.Request, endpoint string
 		return
 	}
 	target, _ := url.Parse("http://node")
-	session.mu.Lock()
-	if session.token == "" {
-		token, err := m.login(r, transport, session)
-		if err != nil {
-			session.mu.Unlock()
-			writeErr(w, 502, err.Error())
-			return
-		}
-		session.token = token
+	token, err := m.bearer(r, session, transport)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
 	}
-	token := session.token
-	session.mu.Unlock()
 	proxy := httputil.ReverseProxy{
 		Transport: transport,
 		Rewrite: func(p *httputil.ProxyRequest) {
