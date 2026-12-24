@@ -133,7 +133,7 @@ func muxConfig() *yamux.Config {
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
 	cfg.KeepAliveInterval = 15 * time.Second
-	cfg.ConnectionWriteTimeout = 10 * time.Second
+	cfg.ConnectionWriteTimeout = 15 * time.Second
 	return cfg
 }
 
@@ -146,6 +146,7 @@ func (store *Store) runLink(ctx context.Context, link linkConfig) {
 		return
 	}
 	defer conn.CloseNow()
+	conn.SetReadLimit(16 * 1024 * 1024)
 	mux, err := yamux.Client(ws.NetConn(ctx, conn, ws.MessageBinary), muxConfig())
 	if err != nil {
 		return
@@ -245,6 +246,7 @@ func (store *Store) Accept(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.CloseNow()
+	conn.SetReadLimit(16 * 1024 * 1024)
 	mux, err := yamux.Server(ws.NetConn(p.lifetime, conn, ws.MessageBinary), muxConfig())
 	if err != nil {
 		return
