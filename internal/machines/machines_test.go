@@ -13,24 +13,31 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"server-dashboard/internal/auth"
+	"server-dashboard/internal/config"
 )
 
 func TestMachineConnection(t *testing.T) {
 	var calls atomic.Int32
+	manager := auth.New(&config.Config{DataDir: t.TempDir()})
+	browser := NewBrowser("windows")
 	remote := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		if r.Header.Get("Cookie") != "" {
-			t.Error("forwarded local cookie")
+		did, err := r.Cookie(auth.DeviceCookieName)
+		if err != nil || len(r.Cookies()) != 1 || !strings.HasPrefix(did.Value, "center-") {
+			t.Error("expected only the scoped device cookie")
+			return
 		}
 		if r.URL.Path == "/api/auth/login" {
 			var login machine
 			if json.NewDecoder(r.Body).Decode(&login) != nil || login.Password != "test-secret" {
 				t.Error("wrong credentials")
 			}
-			writeJSON(w, 200, map[string]any{"ok": true, "token": "remote-session"})
+			manager.RegisterSession(r, &auth.Claims{Username: "admin", JTI: did.Value, Expires: time.Now().Add(time.Hour).Unix()}, "remote-node", false)
+			writeJSON(w, 200, map[string]any{"ok": true, "token": did.Value})
 			return
 		}
-		if r.Header.Get("Authorization") != "Bearer remote-session" {
+		if r.Header.Get("Authorization") != "Bearer "+did.Value {
 			t.Error("wrong remote session")
 		}
 		if r.URL.Path == "/api/ws/metrics" {
@@ -55,8 +62,10 @@ func TestMachineConnection(t *testing.T) {
 	call := func(method, path, user, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, "/api/machines"+path, strings.NewReader(body))
 		req.Header.Set("Cookie", "nexus_token=local")
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/135.0")
+		req.Header.Set("Sec-CH-UA", `"Brave";v="135"`)
 		w := httptest.NewRecorder()
-		store.Serve(w, req, user)
+		store.Serve(w, req, user, browser)
 		return w
 	}
 	body := `{"name":"Laptop","username":"admin","password":"test-secret"}`
@@ -107,7 +116,21 @@ func TestMachineConnection(t *testing.T) {
 	if w := call("GET", path+"/api/auth/me?view=1", "alice", ""); w.Code != 200 || w.Header().Get("Set-Cookie") != "" || !strings.Contains(w.Body.String(), "test-server") {
 		t.Fatal(w.Body)
 	}
-	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { store.Serve(w, r, "alice") }))
+	phone := httptest.NewRequest("GET", "/api/machines"+path+"/api/auth/me?view=1", nil)
+	phone.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14; K) Chrome/135.0 Mobile")
+	phone.Header.Set("Sec-CH-UA-Model", `"Pixel 8"`)
+	store.Serve(httptest.NewRecorder(), phone, "alice", NewBrowser("phone"))
+	sessions := manager.ListSessions(browser.session(entries[0].ID).deviceID, "admin")
+	if len(sessions) != 2 || !sessions[0].IsCurrent || sessions[0].Browser != "Brave" || sessions[0].OS != "Windows" || sessions[0].IP != "192.0.2.1" || sessions[1].DeviceName != "Pixel 8" || sessions[1].Browser != "Chrome" {
+		t.Fatalf("unexpected devices: %+v", sessions)
+	}
+	other := httptest.NewRequest("GET", "/api/machines"+path+"/api/auth/me?view=1", nil)
+	other.Header = phone.Header.Clone()
+	store.Serve(httptest.NewRecorder(), other, "alice", NewBrowser("second-phone"))
+	if got := len(manager.ListSessions("", "admin")); got != 3 {
+		t.Fatalf("expected distinct sessions for identical phones behind the same IP, got %d", got)
+	}
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { store.Serve(w, r, "alice", browser) }))
 	defer hub.Close()
 	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(hub.URL, "http")+"/api/machines"+path+"/api/ws/metrics", http.Header{"Origin": {hub.URL}})
 	if err != nil {

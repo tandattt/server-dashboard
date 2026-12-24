@@ -41,7 +41,8 @@ type card struct {
 type peer struct {
 	mux       *yamux.Session
 	transport *http.Transport
-	session   *machineSession
+	lifetime  context.Context
+	stop      context.CancelFunc
 	summary   Summary
 }
 
@@ -216,7 +217,9 @@ func (store *Store) Accept(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", 401)
 		return
 	}
-	p := &peer{session: newSession("")}
+	lifetime, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p := &peer{lifetime: lifetime, stop: cancel}
 	store.peers[id] = p
 	store.mu.Unlock()
 	defer func() {
@@ -238,7 +241,7 @@ func (store *Store) Accept(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.CloseNow()
-	mux, err := yamux.Server(ws.NetConn(p.session.lifetime, conn, ws.MessageBinary), muxConfig())
+	mux, err := yamux.Server(ws.NetConn(p.lifetime, conn, ws.MessageBinary), muxConfig())
 	if err != nil {
 		return
 	}

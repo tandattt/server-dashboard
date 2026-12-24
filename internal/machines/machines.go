@@ -49,13 +49,34 @@ type Store struct {
 type machineSession struct {
 	mu       sync.Mutex
 	token    string
-	lifetime context.Context
-	stop     context.CancelFunc
+	deviceID string
 }
 
-func newSession(token string) *machineSession {
-	ctx, cancel := context.WithCancel(context.Background())
-	return &machineSession{token: token, lifetime: ctx, stop: cancel}
+// A browser login owns its tokens. The link itself is shared across browsers.
+type Browser struct {
+	deviceID string
+	sessions sync.Map
+}
+
+func NewBrowser(deviceID string) *Browser {
+	return &Browser{deviceID: deviceID}
+}
+
+func (b *Browser) session(id string) *machineSession {
+	key := sha256.Sum256([]byte(b.deviceID + ":" + id))
+	value, _ := b.sessions.LoadOrStore(id, &machineSession{deviceID: "center-" + hex.EncodeToString(key[:16])})
+	return value.(*machineSession)
+}
+
+func (session *machineSession) identify(dst, src *http.Request) {
+	for _, key := range []string{"User-Agent", "Sec-CH-UA", "Sec-CH-UA-Mobile", "Sec-CH-UA-Model", "CF-IPCity", "CF-IPCountry"} {
+		if value := src.Header.Get(key); value != "" {
+			dst.Header.Set(key, value)
+		}
+	}
+	ip, _ := auth.ClientIP(src)
+	dst.Header.Set("X-Nexus-Client-IP", ip)
+	dst.AddCookie(&http.Cookie{Name: auth.DeviceCookieName, Value: session.deviceID})
 }
 
 // The key is independent of the login signing key, which rotates on password changes.
@@ -173,13 +194,14 @@ var machineClient = &http.Client{Transport: machineTransport, Timeout: 12 * time
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-func (m machine) login(ctx context.Context, transport *http.Transport) (string, error) {
+func (m machine) login(source *http.Request, transport *http.Transport, session *machineSession) (string, error) {
 	data, _ := json.Marshal(map[string]string{"username": m.Username, "password": m.Password})
-	req, err := http.NewRequestWithContext(ctx, "POST", "http://node/api/auth/login", bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(source.Context(), "POST", "http://node/api/auth/login", bytes.NewReader(data))
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	session.identify(req, source)
 	resp, err := (&http.Client{Transport: transport, Timeout: 12 * time.Second, CheckRedirect: machineClient.CheckRedirect}).Do(req)
 	if err != nil {
 		return "", errors.New("Không kết nối được máy con.")
@@ -211,7 +233,7 @@ func writeErr(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]string{"error": message})
 }
 
-func (store *Store) Serve(w http.ResponseWriter, r *http.Request, actor string) {
+func (store *Store) Serve(w http.ResponseWriter, r *http.Request, actor string, browser *Browser) {
 	w.Header().Set("Cache-Control", "no-store")
 	id, endpoint, _ := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/api/machines"), "/"), "/")
 	if id == "watch" {
@@ -270,9 +292,9 @@ func (store *Store) Serve(w http.ResponseWriter, r *http.Request, actor string) 
 		store.mu.Unlock()
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
-		stop := context.AfterFunc(peer.session.lifetime, cancel)
+		stop := context.AfterFunc(peer.lifetime, cancel)
 		defer stop()
-		entries[index].forward(w, r.WithContext(ctx), endpoint, peer.session, transport)
+		entries[index].forward(w, r.WithContext(ctx), endpoint, browser.session(id), transport)
 		return
 	}
 	defer store.mu.Unlock()
@@ -291,7 +313,7 @@ func (store *Store) Serve(w http.ResponseWriter, r *http.Request, actor string) 
 	}
 	if id != "" {
 		if p := store.peers[id]; p != nil {
-			p.session.stop()
+			p.stop()
 			delete(store.peers, id)
 		}
 		delete(store.last, id)
@@ -317,7 +339,7 @@ func (m machine) forward(w http.ResponseWriter, r *http.Request, endpoint string
 	target, _ := url.Parse("http://node")
 	session.mu.Lock()
 	if session.token == "" {
-		token, err := m.login(r.Context(), transport)
+		token, err := m.login(r, transport, session)
 		if err != nil {
 			session.mu.Unlock()
 			writeErr(w, 502, err.Error())
@@ -334,6 +356,7 @@ func (m machine) forward(w http.ResponseWriter, r *http.Request, endpoint string
 			p.Out.URL.Path = "/" + endpoint
 			p.Out.URL.RawPath = ""
 			p.Out.Header = make(http.Header)
+			session.identify(p.Out, r)
 			for _, key := range []string{"Content-Type", "Accept", "Range", "Content-Range", "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Protocol"} {
 				if v := r.Header.Get(key); v != "" {
 					p.Out.Header.Set(key, v)

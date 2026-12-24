@@ -80,6 +80,9 @@ func sameDeviceSession(a, b *SessionInfo) bool {
 	if a.DeviceKey != "" && b.DeviceKey != "" && a.DeviceKey == b.DeviceKey {
 		return true
 	}
+	if strings.HasPrefix(a.DeviceKey, "did:center-") || strings.HasPrefix(b.DeviceKey, "did:center-") {
+		return false
+	}
 	if a.DeviceType == "native" && b.DeviceType == "native" {
 		return true
 	}
@@ -104,6 +107,8 @@ func parseDeviceFromRequest(r *http.Request, clientIP string, isNativeDesktop bo
 
 	// Detect Browser
 	switch {
+	case strings.Contains(strings.ToLower(r.Header.Get("Sec-CH-UA")), `"brave"`):
+		browser = "Brave"
 	case strings.Contains(uaLow, "edg/") || strings.Contains(uaLow, "edga/") || strings.Contains(uaLow, "edgios/"):
 		browser = "Edge"
 	case strings.Contains(uaLow, "opr/") || strings.Contains(uaLow, "opera"):
@@ -273,11 +278,26 @@ func (m *Manager) saveSessionsLocked() {
 	}
 }
 
+// Only the paired transport sets this synthetic address. Keep client metadata
+// separate from the network identity used for authorization and rate limits.
+func sessionIP(r *http.Request, fallback string) string {
+	if r != nil && r.RemoteAddr == "remote-node:0" {
+		if ip := net.ParseIP(r.Header.Get("X-Nexus-Client-IP")); ip != nil {
+			return ip.String()
+		}
+	}
+	return fallback
+}
+
 func (m *Manager) RegisterSession(r *http.Request, claims *Claims, clientIP string, isNativeDesktop bool) {
 	if claims == nil || claims.JTI == "" {
 		return
 	}
+	clientIP = sessionIP(r, clientIP)
 	devType, devName, osName, browser, location := parseDeviceFromRequest(r, clientIP, isNativeDesktop)
+	if r.RemoteAddr == "remote-node:0" {
+		location += " · NexusOps Center"
+	}
 	devKey := computeDeviceKey(r, devType, devName, osName, browser, clientIP, isNativeDesktop)
 	now := time.Now().Unix()
 	info := &SessionInfo{

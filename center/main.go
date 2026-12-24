@@ -86,7 +86,7 @@ func centerHandler(dir, password string) http.Handler {
 			limiter.RecordSuccess(ip)
 			token := rand.Text()
 			lifetime := 12 * time.Hour
-			sessions.Store(token, true)
+			sessions.Store(token, machines.NewBrowser(auth.EnsureDeviceCookie(w, r)))
 			time.AfterFunc(lifetime, func() { sessions.Delete(token) })
 			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/api", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: auth.IsSecureRequest(r), MaxAge: int(lifetime.Seconds())})
 			w.WriteHeader(204)
@@ -97,7 +97,8 @@ func centerHandler(dir, password string) http.Handler {
 			http.Error(w, "Unauthorized", 401)
 			return
 		}
-		if _, ok := sessions.Load(cookie.Value); !ok {
+		browser, ok := sessions.Load(cookie.Value)
+		if !ok {
 			http.Error(w, "Unauthorized", 401)
 			return
 		}
@@ -115,7 +116,7 @@ func centerHandler(dir, password string) http.Handler {
 				http.NotFound(w, r)
 				return
 			}
-			hub.Serve(w, r, "center")
+			hub.Serve(w, r, "center", browser.(*machines.Browser))
 		}
 	})
 }

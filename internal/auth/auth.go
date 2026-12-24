@@ -231,7 +231,7 @@ func (m *Manager) Middleware(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		clientIP, _ := ClientIP(r)
-		m.TouchSession(claims.JTI, clientIP)
+		m.TouchSession(claims.JTI, sessionIP(r, clientIP))
 		next(w, r)
 	}
 }
@@ -246,7 +246,7 @@ func (m *Manager) RequirePerm(perm string, next http.HandlerFunc) http.HandlerFu
 			return
 		}
 		clientIP, _ := ClientIP(r)
-		m.TouchSession(claims.JTI, clientIP)
+		m.TouchSession(claims.JTI, sessionIP(r, clientIP))
 		if !m.cfg.HasPermission(claims.Username, perm) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
