@@ -539,36 +539,40 @@ class ScreenHelper:
 
     # ---------------- Input Injection ----------------
 
+    def _rd_notify_locked(self, method: str, variant: GLib.Variant) -> None:
+        if not self.rd_path or self.bus is None:
+            return
+        # Use async fire-and-forget D-Bus call (FIFO-ordered on GDBusConnection) so
+        # brief GNOME Shell stalls never block or trigger "Timeout was reached (24)".
+        self.bus.call(
+            "org.gnome.Mutter.RemoteDesktop",
+            self.rd_path,
+            "org.gnome.Mutter.RemoteDesktop.Session",
+            method,
+            variant,
+            None,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            5000,
+            None,
+            None,
+        )
+
     def _move_pointer_locked(self, nx: float, ny: float) -> None:
         x = clamp(float(nx), 0.0, 1.0) * max(1, self.logical_w - 1)
         y = clamp(float(ny), 0.0, 1.0) * max(1, self.logical_h - 1)
         if self.backend == "gnome-wayland" and self.rd_path and self.stream_path:
-            self.bus.call_sync(
-                "org.gnome.Mutter.RemoteDesktop",
-                self.rd_path,
-                "org.gnome.Mutter.RemoteDesktop.Session",
+            self._rd_notify_locked(
                 "NotifyPointerMotionAbsolute",
                 GLib.Variant("(sdd)", (self.stream_path, float(x), float(y))),
-                None,
-                Gio.DBusCallFlags.NONE,
-                1000,
-                None,
             )
         elif self.backend == "x11" and self.xdotool_bin:
             subprocess.run([self.xdotool_bin, "mousemove", str(int(x)), str(int(y))], timeout=1, check=False)
 
     def _send_button_raw_locked(self, evdev_btn: int, down: bool) -> None:
         if self.backend == "gnome-wayland" and self.rd_path:
-            self.bus.call_sync(
-                "org.gnome.Mutter.RemoteDesktop",
-                self.rd_path,
-                "org.gnome.Mutter.RemoteDesktop.Session",
+            self._rd_notify_locked(
                 "NotifyPointerButton",
                 GLib.Variant("(ib)", (int(evdev_btn), bool(down))),
-                None,
-                Gio.DBusCallFlags.NONE,
-                1000,
-                None,
             )
         elif self.backend == "x11" and self.xdotool_bin:
             xbtn = {0x110: "1", 0x112: "2", 0x111: "3"}.get(evdev_btn, "1")
@@ -577,30 +581,16 @@ class ScreenHelper:
 
     def _send_keycode_raw_locked(self, evdev_kc: int, down: bool) -> None:
         if self.backend == "gnome-wayland" and self.rd_path:
-            self.bus.call_sync(
-                "org.gnome.Mutter.RemoteDesktop",
-                self.rd_path,
-                "org.gnome.Mutter.RemoteDesktop.Session",
+            self._rd_notify_locked(
                 "NotifyKeyboardKeycode",
                 GLib.Variant("(ub)", (int(evdev_kc), bool(down))),
-                None,
-                Gio.DBusCallFlags.NONE,
-                1000,
-                None,
             )
 
     def _send_keysym_raw_locked(self, keysym: int, down: bool) -> None:
         if self.backend == "gnome-wayland" and self.rd_path:
-            self.bus.call_sync(
-                "org.gnome.Mutter.RemoteDesktop",
-                self.rd_path,
-                "org.gnome.Mutter.RemoteDesktop.Session",
+            self._rd_notify_locked(
                 "NotifyKeyboardKeysym",
                 GLib.Variant("(ub)", (int(keysym), bool(down))),
-                None,
-                Gio.DBusCallFlags.NONE,
-                1000,
-                None,
             )
 
     def handle_command(self, cmd: dict) -> None:
@@ -636,29 +626,9 @@ class ScreenHelper:
                     dy = int(clamp(int(cmd.get("dy", 0)), -5, 5))
                     if self.backend == "gnome-wayland" and self.rd_path:
                         if dy != 0:
-                            self.bus.call_sync(
-                                "org.gnome.Mutter.RemoteDesktop",
-                                self.rd_path,
-                                "org.gnome.Mutter.RemoteDesktop.Session",
-                                "NotifyPointerAxisDiscrete",
-                                GLib.Variant("(ui)", (0, dy)),
-                                None,
-                                Gio.DBusCallFlags.NONE,
-                                1000,
-                                None,
-                            )
+                            self._rd_notify_locked("NotifyPointerAxisDiscrete", GLib.Variant("(ui)", (0, dy)))
                         if dx != 0:
-                            self.bus.call_sync(
-                                "org.gnome.Mutter.RemoteDesktop",
-                                self.rd_path,
-                                "org.gnome.Mutter.RemoteDesktop.Session",
-                                "NotifyPointerAxisDiscrete",
-                                GLib.Variant("(ui)", (1, dx)),
-                                None,
-                                Gio.DBusCallFlags.NONE,
-                                1000,
-                                None,
-                            )
+                            self._rd_notify_locked("NotifyPointerAxisDiscrete", GLib.Variant("(ui)", (1, dx)))
                     elif self.backend == "x11" and self.xdotool_bin and dy != 0:
                         btn = "5" if dy > 0 else "4"
                         subprocess.run([self.xdotool_bin, "click", btn], timeout=1, check=False)
