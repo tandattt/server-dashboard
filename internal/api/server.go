@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -117,6 +119,7 @@ func (s *Server) Handler() http.Handler {
 	// Docker Engine
 	mux.HandleFunc("/api/docker/containers", s.authMgr.RequirePerm(config.PermDockerView, s.handleDockerContainers))
 	mux.HandleFunc("/api/docker/container/action", s.authMgr.RequirePerm(config.PermDockerControl, s.handleDockerContainerAction))
+	mux.HandleFunc("/api/docker/rebuild/status", s.authMgr.RequirePerm(config.PermDockerControl, s.handleDockerRebuildStatus))
 	mux.HandleFunc("/api/docker/container/logs", s.authMgr.RequirePerm(config.PermDockerView, s.handleDockerContainerLogs))
 	mux.HandleFunc("/api/ws/docker/logs", s.authMgr.RequirePerm(config.PermDockerView, s.handleDockerContainerLogsWS))
 	mux.HandleFunc("/api/docker/container/inspect", s.authMgr.RequirePerm(config.PermDockerView, s.handleDockerContainerInspect))
@@ -1006,18 +1009,84 @@ func (s *Server) handleDockerContainerAction(w http.ResponseWriter, r *http.Requ
 	}
 	if req.Action == "rebuild" || req.Action == "rebuild-stack" {
 		wholeStack := req.Action == "rebuild-stack"
-		out, err := s.dockerCli.RebuildContainer(req.ID, wholeStack)
-		if err != nil {
-			s.auditLog.RecordActor(actor, "docker", req.Action, req.ID, "failed", err.Error())
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "output": out})
-			return
+		jobID := fmt.Sprintf("rb-%d", time.Now().UnixNano())
+		job := &rebuildJob{
+			ID:        jobID,
+			Container: req.ID,
+			Action:    req.Action,
+			Status:    "running",
+			Message:   "Đang khởi tạo build...",
+			UpdatedAt: time.Now().UnixMilli(),
 		}
-		detail := "Container rebuild (--build --force-recreate)"
-		if wholeStack {
-			detail = "Compose stack rebuild (--build --force-recreate)"
+		rebuildJobsMu.Lock()
+		if rebuildJobs == nil {
+			rebuildJobs = make(map[string]*rebuildJob)
 		}
-		s.auditLog.RecordActor(actor, "docker", req.Action, req.ID, "success", detail)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": out})
+		rebuildJobs[jobID] = job
+		rebuildJobsMu.Unlock()
+
+		go func() {
+			var maxTotal int
+			var curStep int
+			out, err := s.dockerCli.RebuildContainerStream(req.ID, wholeStack, func(line string) {
+				trimmed := strings.TrimSpace(line)
+				if trimmed == "" {
+					return
+				}
+				rebuildJobsMu.Lock()
+				defer rebuildJobsMu.Unlock()
+				job.Message = trimmed
+				if len(job.Message) > 120 {
+					job.Message = job.Message[:120] + "…"
+				}
+				if m := buildStepRe.FindStringSubmatch(trimmed); len(m) == 3 {
+					step, e1 := strconv.Atoi(m[1])
+					total, e2 := strconv.Atoi(m[2])
+					if e1 == nil && e2 == nil && total > 0 && step >= 0 && step <= total {
+						if total > maxTotal {
+							maxTotal = total
+							curStep = step
+						} else if total == maxTotal && step > curStep {
+							curStep = step
+						}
+						if maxTotal > 0 {
+							pct := (curStep * 100) / maxTotal
+							if pct >= 100 {
+								pct = 99
+							}
+							job.Step = curStep
+							job.Total = maxTotal
+							job.Percent = pct
+							job.HasPct = true
+						}
+					}
+				}
+				job.UpdatedAt = time.Now().UnixMilli()
+			})
+
+			rebuildJobsMu.Lock()
+			defer rebuildJobsMu.Unlock()
+			job.Output = out
+			job.UpdatedAt = time.Now().UnixMilli()
+			if err != nil {
+				job.Status = "error"
+				job.Error = err.Error()
+				job.Message = "Build thất bại"
+				s.auditLog.RecordActor(actor, "docker", req.Action, req.ID, "failed", err.Error())
+				return
+			}
+			job.Status = "done"
+			job.Percent = 100
+			job.HasPct = true
+			job.Message = "Hoàn tất"
+			detail := "Container rebuild (--build --force-recreate)"
+			if wholeStack {
+				detail = "Compose stack rebuild (--build --force-recreate)"
+			}
+			s.auditLog.RecordActor(actor, "docker", req.Action, req.ID, "success", detail)
+		}()
+
+		writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "async": true, "jobId": jobID})
 		return
 	}
 	if err := s.dockerCli.ContainerAction(req.ID, req.Action); err != nil {
@@ -1027,6 +1096,45 @@ func (s *Server) handleDockerContainerAction(w http.ResponseWriter, r *http.Requ
 	}
 	s.auditLog.RecordActor(actor, "docker", req.Action, req.ID, "success", "Container "+req.Action)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+type rebuildJob struct {
+	ID        string `json:"id"`
+	Container string `json:"container"`
+	Action    string `json:"action"`
+	Status    string `json:"status"`
+	Step      int    `json:"step,omitempty"`
+	Total     int    `json:"total,omitempty"`
+	Percent   int    `json:"percent,omitempty"`
+	HasPct    bool   `json:"hasPercent"`
+	Message   string `json:"message,omitempty"`
+	Error     string `json:"error,omitempty"`
+	Output    string `json:"output,omitempty"`
+	UpdatedAt int64  `json:"updatedAt"`
+}
+
+var (
+	rebuildJobsMu sync.Mutex
+	rebuildJobs   map[string]*rebuildJob
+	buildStepRe   = regexp.MustCompile(`\[(?:[^\]]*?\s)?(\d+)/(\d+)\]`)
+)
+
+func (s *Server) handleDockerRebuildStatus(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "Missing job id")
+		return
+	}
+	rebuildJobsMu.Lock()
+	job, ok := rebuildJobs[id]
+	if !ok {
+		rebuildJobsMu.Unlock()
+		writeErr(w, http.StatusNotFound, "Rebuild job not found")
+		return
+	}
+	snapshot := *job
+	rebuildJobsMu.Unlock()
+	writeJSON(w, http.StatusOK, snapshot)
 }
 
 func (s *Server) handleDockerContainerLogs(w http.ResponseWriter, r *http.Request) {

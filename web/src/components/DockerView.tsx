@@ -40,7 +40,9 @@ export const DockerView: React.FC = () => {
   const [withStats, setWithStats] = useState(true);
   const [loading, setLoading] = useState(true);
   const [copied, setCopied] = useState(false);
-  const [busyActions, setBusyActions] = useState<Record<string, { action: string; progress: number }>>({});
+  const [busyActions, setBusyActions] = useState<
+    Record<string, { action: string; progress: number | null; message?: string }>
+  >({});
   const progressTimersRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
@@ -153,34 +155,66 @@ export const DockerView: React.FC = () => {
     }
 
     const isBuildAction = action === 'rebuild' || action === 'rebuild-stack';
-    setBusyActions((prev) => ({ ...prev, [busyKey]: { action, progress: 10 } }));
-    const timer = window.setInterval(() => {
-      setBusyActions((prev) => {
-        const cur = prev[busyKey];
-        if (!cur || cur.progress >= 92) return prev;
-        const step = isBuildAction
-          ? cur.progress < 40
-            ? 4
-            : cur.progress < 75
-            ? 2
-            : 1
-          : cur.progress < 50
-          ? 11
-          : cur.progress < 75
-          ? 6
-          : 2;
-        return { ...prev, [busyKey]: { ...cur, progress: Math.min(92, cur.progress + step) } };
-      });
-    }, isBuildAction ? 700 : 180);
-    progressTimersRef.current[busyKey] = timer;
+    let timer: number | undefined;
+    if (isBuildAction) {
+      setBusyActions((prev) => ({
+        ...prev,
+        [busyKey]: { action, progress: null, message: 'Đang khởi tạo build...' },
+      }));
+    } else {
+      setBusyActions((prev) => ({ ...prev, [busyKey]: { action, progress: 10 } }));
+      timer = window.setInterval(() => {
+        setBusyActions((prev) => {
+          const cur = prev[busyKey];
+          if (!cur || cur.progress === null || cur.progress >= 92) return prev;
+          const step = cur.progress < 50 ? 11 : cur.progress < 75 ? 6 : 2;
+          return { ...prev, [busyKey]: { ...cur, progress: Math.min(92, cur.progress + step) } };
+        });
+      }, 180);
+      progressTimersRef.current[busyKey] = timer;
+    }
 
     try {
-      await apiFetch('/api/docker/container/action', {
-        method: 'POST',
-        body: JSON.stringify({ id, action }),
-      });
-      window.clearInterval(timer);
-      delete progressTimersRef.current[busyKey];
+      const res = await apiFetch<{ ok: boolean; async?: boolean; jobId?: string }>(
+        '/api/docker/container/action',
+        {
+          method: 'POST',
+          body: JSON.stringify({ id, action }),
+        }
+      );
+
+      if (isBuildAction && res?.async && res.jobId) {
+        const jobId = res.jobId;
+        while (true) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1000));
+          const job = await apiFetch<{
+            status: 'running' | 'done' | 'error';
+            percent?: number;
+            hasPercent?: boolean;
+            message?: string;
+            error?: string;
+          }>(`/api/docker/rebuild/status?id=${encodeURIComponent(jobId)}`);
+          setBusyActions((prev) => ({
+            ...prev,
+            [busyKey]: {
+              action,
+              progress: job.hasPercent && typeof job.percent === 'number' ? job.percent : null,
+              message: job.message,
+            },
+          }));
+          if (job.status === 'done') {
+            break;
+          }
+          if (job.status === 'error') {
+            throw new Error(job.error || 'Rebuild thất bại');
+          }
+        }
+      }
+
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        delete progressTimersRef.current[busyKey];
+      }
       setBusyActions((prev) => ({ ...prev, [busyKey]: { action, progress: 100 } }));
       toast.success(
         action === 'rebuild-stack' ? 'Đã Rebuild cả cụm Compose' : `Đã thực thi ${action.toUpperCase()}`,
@@ -189,8 +223,10 @@ export const DockerView: React.FC = () => {
       await loadContainers();
       await new Promise((resolve) => window.setTimeout(resolve, 250));
     } catch (e: any) {
-      window.clearInterval(timer);
-      delete progressTimersRef.current[busyKey];
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        delete progressTimersRef.current[busyKey];
+      }
       toast.error(
         action === 'rebuild-stack'
           ? `Không thể rebuild cụm "${name}"`
@@ -590,7 +626,7 @@ export const DockerView: React.FC = () => {
                     className="relative overflow-hidden inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 disabled:opacity-75 disabled:cursor-wait text-cyan-300 text-xs font-medium cursor-pointer"
                     title={`Build lại image & khởi chạy lại service "${c.composeService}" (${c.composeWorkdir})`}
                   >
-                    {isAction('rebuild') && (
+                    {isAction('rebuild') && busy!.progress !== null && (
                       <span
                         className="absolute inset-y-0 left-0 bg-cyan-400/25 transition-all duration-150"
                         style={{ width: `${busy!.progress}%` }}
@@ -598,7 +634,11 @@ export const DockerView: React.FC = () => {
                     )}
                     <Hammer className={`w-3.5 h-3.5 relative z-10 ${isAction('rebuild') ? 'animate-bounce' : ''}`} />
                     <span className="relative z-10">
-                      {isAction('rebuild') ? `Rebuild ${busy!.progress}%` : 'Rebuild'}
+                      {isAction('rebuild')
+                        ? busy!.progress !== null
+                          ? `Rebuild ${busy!.progress}%`
+                          : 'Đang build...'
+                        : 'Rebuild'}
                     </span>
                   </button>
                 )}

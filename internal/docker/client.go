@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -372,7 +373,13 @@ func (c *Client) ContainerAction(id, action string) error {
 // RebuildContainer rebuilds and recreates either a single Docker Compose service container
 // (wholeStack=false) or the entire Compose stack (wholeStack=true) using its com.docker.compose.* labels.
 func (c *Client) RebuildContainer(id string, wholeStack bool) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	return c.RebuildContainerStream(id, wholeStack, nil)
+}
+
+// RebuildContainerStream runs docker compose up -d --build --force-recreate with --progress plain
+// and streams each output line to onLine as it arrives.
+func (c *Client) RebuildContainerStream(id string, wholeStack bool, onLine func(string)) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 
 	var inspect struct {
@@ -395,7 +402,7 @@ func (c *Client) RebuildContainer(id string, wholeStack bool) (string, error) {
 		return "", fmt.Errorf("không tìm thấy thư mục dự án Compose: %s", workdir)
 	}
 
-	args := []string{"compose"}
+	args := []string{"compose", "--progress", "plain"}
 	if cfgFiles != "" {
 		for _, f := range strings.Split(cfgFiles, ",") {
 			f = strings.TrimSpace(f)
@@ -414,8 +421,39 @@ func (c *Client) RebuildContainer(id string, wholeStack bool) (string, error) {
 
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Dir = workdir
-	out, err := cmd.CombinedOutput()
-	outStr := strings.TrimSpace(string(out))
+
+	pr, pw := io.Pipe()
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+
+	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return "", fmt.Errorf("không thể khởi chạy docker compose rebuild: %w", err)
+	}
+
+	var buf strings.Builder
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		scanner := bufio.NewScanner(pr)
+		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			line := scanner.Text()
+			buf.WriteString(line)
+			buf.WriteByte('\n')
+			if onLine != nil {
+				onLine(line)
+			}
+		}
+	}()
+
+	err := cmd.Wait()
+	_ = pw.Close()
+	<-done
+	_ = pr.Close()
+
+	outStr := strings.TrimSpace(buf.String())
 	if err != nil {
 		if outStr != "" {
 			lines := strings.Split(outStr, "\n")
