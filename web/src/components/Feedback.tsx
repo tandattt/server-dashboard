@@ -146,7 +146,7 @@ export const FeedbackProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 <div className="min-w-0">
                   <div className={`text-xs font-bold leading-snug ${styles.title}`}>{t.title}</div>
                   {t.detail && (
-                    <div className="text-[11px] text-slate-300 mt-0.5 break-words leading-relaxed">
+                    <div className="text-[11px] text-slate-300 mt-0.5 break-words whitespace-pre-wrap leading-relaxed max-h-48 overflow-y-auto pr-1">
                       {t.detail}
                     </div>
                   )}

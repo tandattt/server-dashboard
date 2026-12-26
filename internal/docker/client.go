@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"sort"
 	"strings"
 	"sync"
@@ -366,6 +367,70 @@ func (c *Client) ContainerAction(id, action string) error {
 	default:
 		return errors.New("unsupported container action: " + action)
 	}
+}
+
+// RebuildContainer rebuilds and recreates either a single Docker Compose service container
+// (wholeStack=false) or the entire Compose stack (wholeStack=true) using its com.docker.compose.* labels.
+func (c *Client) RebuildContainer(id string, wholeStack bool) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	var inspect struct {
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+	}
+	if err := c.getJSON(ctx, fmt.Sprintf("/containers/%s/json", url.PathEscape(id)), &inspect); err != nil {
+		return "", fmt.Errorf("không thể đọc thông tin container: %w", err)
+	}
+
+	workdir := strings.TrimSpace(inspect.Config.Labels["com.docker.compose.project.working_dir"])
+	service := strings.TrimSpace(inspect.Config.Labels["com.docker.compose.service"])
+	cfgFiles := strings.TrimSpace(inspect.Config.Labels["com.docker.compose.project.config_files"])
+
+	if workdir == "" || (!wholeStack && service == "") {
+		return "", errors.New("container này không được tạo bởi Docker Compose nên không thể tự Rebuild")
+	}
+	if st, err := os.Stat(workdir); err != nil || !st.IsDir() {
+		return "", fmt.Errorf("không tìm thấy thư mục dự án Compose: %s", workdir)
+	}
+
+	args := []string{"compose"}
+	if cfgFiles != "" {
+		for _, f := range strings.Split(cfgFiles, ",") {
+			f = strings.TrimSpace(f)
+			if f != "" {
+				if _, err := os.Stat(f); err == nil {
+					args = append(args, "-f", f)
+				}
+			}
+		}
+	}
+	if wholeStack {
+		args = append(args, "up", "-d", "--build", "--force-recreate")
+	} else {
+		args = append(args, "up", "-d", "--build", "--force-recreate", "--no-deps", service)
+	}
+
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Dir = workdir
+	out, err := cmd.CombinedOutput()
+	outStr := strings.TrimSpace(string(out))
+	if err != nil {
+		if outStr != "" {
+			lines := strings.Split(outStr, "\n")
+			if len(lines) > 12 {
+				lines = lines[len(lines)-12:]
+			}
+			tail := strings.TrimSpace(strings.Join(lines, "\n"))
+			if len(tail) > 900 {
+				tail = "…" + tail[len(tail)-900:]
+			}
+			return outStr, fmt.Errorf("docker compose rebuild thất bại (%v):\n%s", err, tail)
+		}
+		return "", fmt.Errorf("docker compose rebuild thất bại: %w", err)
+	}
+	return outStr, nil
 }
 
 func (c *Client) ContainerLogs(id string, tail int) (string, error) {

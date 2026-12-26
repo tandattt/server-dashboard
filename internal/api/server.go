@@ -1004,6 +1004,22 @@ func (s *Server) handleDockerContainerAction(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusForbidden, err.Error())
 		return
 	}
+	if req.Action == "rebuild" || req.Action == "rebuild-stack" {
+		wholeStack := req.Action == "rebuild-stack"
+		out, err := s.dockerCli.RebuildContainer(req.ID, wholeStack)
+		if err != nil {
+			s.auditLog.RecordActor(actor, "docker", req.Action, req.ID, "failed", err.Error())
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "output": out})
+			return
+		}
+		detail := "Container rebuild (--build --force-recreate)"
+		if wholeStack {
+			detail = "Compose stack rebuild (--build --force-recreate)"
+		}
+		s.auditLog.RecordActor(actor, "docker", req.Action, req.ID, "success", detail)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": out})
+		return
+	}
 	if err := s.dockerCli.ContainerAction(req.ID, req.Action); err != nil {
 		s.auditLog.RecordActor(actor, "docker", req.Action, req.ID, "failed", err.Error())
 		writeErr(w, http.StatusBadRequest, err.Error())
