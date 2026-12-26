@@ -18,6 +18,7 @@ import {
   ArrowDown,
   Search,
   Hammer,
+  Loader2,
 } from 'lucide-react';
 import {
   ContainerSummary,
@@ -43,13 +44,6 @@ export const DockerView: React.FC = () => {
   const [busyActions, setBusyActions] = useState<
     Record<string, { action: string; progress: number | null; message?: string }>
   >({});
-  const progressTimersRef = useRef<Record<string, number>>({});
-
-  useEffect(() => {
-    return () => {
-      Object.values(progressTimersRef.current).forEach((timer) => window.clearInterval(timer));
-    };
-  }, []);
 
   const [drawerTitle, setDrawerTitle] = useState('');
   const [drawerContent, setDrawerContent] = useState('');
@@ -155,24 +149,14 @@ export const DockerView: React.FC = () => {
     }
 
     const isBuildAction = action === 'rebuild' || action === 'rebuild-stack';
-    let timer: number | undefined;
-    if (isBuildAction) {
-      setBusyActions((prev) => ({
-        ...prev,
-        [busyKey]: { action, progress: null, message: 'Đang khởi tạo build...' },
-      }));
-    } else {
-      setBusyActions((prev) => ({ ...prev, [busyKey]: { action, progress: 10 } }));
-      timer = window.setInterval(() => {
-        setBusyActions((prev) => {
-          const cur = prev[busyKey];
-          if (!cur || cur.progress === null || cur.progress >= 92) return prev;
-          const step = cur.progress < 50 ? 11 : cur.progress < 75 ? 6 : 2;
-          return { ...prev, [busyKey]: { ...cur, progress: Math.min(92, cur.progress + step) } };
-        });
-      }, 180);
-      progressTimersRef.current[busyKey] = timer;
-    }
+    setBusyActions((prev) => ({
+      ...prev,
+      [busyKey]: {
+        action,
+        progress: null,
+        message: isBuildAction ? 'Đang khởi tạo build...' : undefined,
+      },
+    }));
 
     try {
       const res = await apiFetch<{ ok: boolean; async?: boolean; jobId?: string }>(
@@ -211,22 +195,18 @@ export const DockerView: React.FC = () => {
         }
       }
 
-      if (timer !== undefined) {
-        window.clearInterval(timer);
-        delete progressTimersRef.current[busyKey];
+      if (isBuildAction) {
+        setBusyActions((prev) => ({ ...prev, [busyKey]: { action, progress: 100, message: 'Hoàn tất' } }));
       }
-      setBusyActions((prev) => ({ ...prev, [busyKey]: { action, progress: 100 } }));
       toast.success(
         action === 'rebuild-stack' ? 'Đã Rebuild cả cụm Compose' : `Đã thực thi ${action.toUpperCase()}`,
         action === 'rebuild-stack' ? `Compose: ${name}` : `Container: ${name}`
       );
       await loadContainers();
-      await new Promise((resolve) => window.setTimeout(resolve, 250));
-    } catch (e: any) {
-      if (timer !== undefined) {
-        window.clearInterval(timer);
-        delete progressTimersRef.current[busyKey];
+      if (isBuildAction) {
+        await new Promise((resolve) => window.setTimeout(resolve, 250));
       }
+    } catch (e: any) {
       toast.error(
         action === 'rebuild-stack'
           ? `Không thể rebuild cụm "${name}"`
@@ -553,68 +533,47 @@ export const DockerView: React.FC = () => {
                   <button
                     disabled={isBusy}
                     onClick={() => doAction(c.id, c.name, 'start')}
-                    className="relative overflow-hidden inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-75 disabled:cursor-wait text-emerald-300 text-xs font-medium cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-75 disabled:cursor-wait text-emerald-300 text-xs font-medium cursor-pointer"
                   >
-                    {isAction('start') && (
-                      <span
-                        className="absolute inset-y-0 left-0 bg-emerald-400/25 transition-all duration-150"
-                        style={{ width: `${busy!.progress}%` }}
-                      />
+                    {isAction('start') ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Play className="w-3.5 h-3.5" />
                     )}
-                    <Play className={`w-3.5 h-3.5 relative z-10 ${isAction('start') ? 'animate-pulse' : ''}`} />
-                    <span className="relative z-10">
-                      {isAction('start') ? `Start ${busy!.progress}%` : 'Start'}
-                    </span>
+                    <span>{isAction('start') ? 'Starting...' : 'Start'}</span>
                   </button>
                 ) : (
                   <>
                     <button
                       disabled={isBusy}
                       onClick={() => doAction(c.id, c.name, 'restart')}
-                      className="relative overflow-hidden inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-75 disabled:cursor-wait text-amber-300 text-xs font-medium cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-75 disabled:cursor-wait text-amber-300 text-xs font-medium cursor-pointer"
                     >
-                      {isAction('restart') && (
-                        <span
-                          className="absolute inset-y-0 left-0 bg-amber-400/25 transition-all duration-150"
-                          style={{ width: `${busy!.progress}%` }}
-                        />
-                      )}
-                      <RotateCw className={`w-3.5 h-3.5 relative z-10 ${isAction('restart') ? 'animate-spin' : ''}`} />
-                      <span className="relative z-10">
-                        {isAction('restart') ? `Restart ${busy!.progress}%` : 'Restart'}
-                      </span>
+                      <RotateCw className={`w-3.5 h-3.5 ${isAction('restart') ? 'animate-spin' : ''}`} />
+                      <span>{isAction('restart') ? 'Restarting...' : 'Restart'}</span>
                     </button>
                     <button
                       disabled={isBusy}
                       onClick={() => doAction(c.id, c.name, 'stop')}
-                      className="relative overflow-hidden inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-75 disabled:cursor-wait text-rose-300 text-xs font-medium cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-75 disabled:cursor-wait text-rose-300 text-xs font-medium cursor-pointer"
                     >
-                      {isAction('stop') && (
-                        <span
-                          className="absolute inset-y-0 left-0 bg-rose-400/25 transition-all duration-150"
-                          style={{ width: `${busy!.progress}%` }}
-                        />
+                      {isAction('stop') ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Square className="w-3.5 h-3.5" />
                       )}
-                      <Square className={`w-3.5 h-3.5 relative z-10 ${isAction('stop') ? 'animate-pulse' : ''}`} />
-                      <span className="relative z-10">
-                        {isAction('stop') ? `Stop ${busy!.progress}%` : 'Stop'}
-                      </span>
+                      <span>{isAction('stop') ? 'Stopping...' : 'Stop'}</span>
                     </button>
                     <button
                       disabled={isBusy}
                       onClick={() => doAction(c.id, c.name, c.state === 'paused' ? 'unpause' : 'pause')}
-                      className="relative overflow-hidden inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-75 disabled:cursor-wait text-slate-300 text-xs cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-75 disabled:cursor-wait text-slate-300 text-xs cursor-pointer"
                       title="Pause / Unpause"
                     >
-                      {(isAction('pause') || isAction('unpause')) && (
-                        <span
-                          className="absolute inset-y-0 left-0 bg-slate-400/25 transition-all duration-150"
-                          style={{ width: `${busy!.progress}%` }}
-                        />
-                      )}
-                      <Pause className={`w-3.5 h-3.5 relative z-10 ${isAction('pause') || isAction('unpause') ? 'animate-pulse' : ''}`} />
-                      {(isAction('pause') || isAction('unpause')) && (
-                        <span className="relative z-10 font-mono text-[10px]">{busy!.progress}%</span>
+                      {isAction('pause') || isAction('unpause') ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Pause className="w-3.5 h-3.5" />
                       )}
                     </button>
                   </>
@@ -624,7 +583,11 @@ export const DockerView: React.FC = () => {
                     disabled={isBusy}
                     onClick={() => doAction(c.id, c.name, 'rebuild')}
                     className="relative overflow-hidden inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 disabled:opacity-75 disabled:cursor-wait text-cyan-300 text-xs font-medium cursor-pointer"
-                    title={`Build lại image & khởi chạy lại service "${c.composeService}" (${c.composeWorkdir})`}
+                    title={
+                      isAction('rebuild') && busy?.message
+                        ? busy.message
+                        : `Build lại image & khởi chạy lại service "${c.composeService}" (${c.composeWorkdir})`
+                    }
                   >
                     {isAction('rebuild') && busy!.progress !== null && (
                       <span
@@ -632,7 +595,11 @@ export const DockerView: React.FC = () => {
                         style={{ width: `${busy!.progress}%` }}
                       />
                     )}
-                    <Hammer className={`w-3.5 h-3.5 relative z-10 ${isAction('rebuild') ? 'animate-bounce' : ''}`} />
+                    {isAction('rebuild') ? (
+                      <Loader2 className="w-3.5 h-3.5 relative z-10 animate-spin" />
+                    ) : (
+                      <Hammer className="w-3.5 h-3.5 relative z-10" />
+                    )}
                     <span className="relative z-10">
                       {isAction('rebuild')
                         ? busy!.progress !== null
@@ -659,18 +626,13 @@ export const DockerView: React.FC = () => {
                 <button
                   disabled={isBusy}
                   onClick={() => doAction(c.id, c.name, 'remove')}
-                  className="relative overflow-hidden inline-flex items-center gap-1 p-1.5 rounded-lg bg-slate-800/80 hover:bg-rose-500/20 disabled:opacity-75 disabled:cursor-wait text-slate-400 hover:text-rose-300 cursor-pointer"
+                  className="inline-flex items-center gap-1 p-1.5 rounded-lg bg-slate-800/80 hover:bg-rose-500/20 disabled:opacity-75 disabled:cursor-wait text-slate-400 hover:text-rose-300 cursor-pointer"
                   title="Xóa container"
                 >
-                  {isAction('remove') && (
-                    <span
-                      className="absolute inset-y-0 left-0 bg-rose-400/25 transition-all duration-150"
-                      style={{ width: `${busy!.progress}%` }}
-                    />
-                  )}
-                  <Trash2 className={`w-3.5 h-3.5 relative z-10 ${isAction('remove') ? 'animate-pulse text-rose-300' : ''}`} />
-                  {isAction('remove') && (
-                    <span className="relative z-10 font-mono text-[10px] text-rose-300">{busy!.progress}%</span>
+                  {isAction('remove') ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-300" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5" />
                   )}
                 </button>
               </div>
@@ -707,17 +669,29 @@ export const DockerView: React.FC = () => {
                         disabled={isStackBusy}
                         onClick={() => doAction(block.anchor!.id, block.project, 'rebuild-stack')}
                         className="relative overflow-hidden inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 disabled:opacity-75 disabled:cursor-wait text-indigo-200 text-xs font-semibold shrink-0 cursor-pointer"
-                        title={`Rebuild toàn bộ cụm Compose "${block.project}" (${block.anchor.composeWorkdir})`}
+                        title={
+                          isStackBusy && stackBusy?.message
+                            ? stackBusy.message
+                            : `Rebuild toàn bộ cụm Compose "${block.project}" (${block.anchor.composeWorkdir})`
+                        }
                       >
-                        {isStackBusy && (
+                        {isStackBusy && stackBusy!.progress !== null && (
                           <span
                             className="absolute inset-y-0 left-0 bg-indigo-400/30 transition-all duration-150"
                             style={{ width: `${stackBusy!.progress}%` }}
                           />
                         )}
-                        <Hammer className={`w-3.5 h-3.5 relative z-10 ${isStackBusy ? 'animate-bounce' : ''}`} />
+                        {isStackBusy ? (
+                          <Loader2 className="w-3.5 h-3.5 relative z-10 animate-spin" />
+                        ) : (
+                          <Hammer className="w-3.5 h-3.5 relative z-10" />
+                        )}
                         <span className="relative z-10">
-                          {isStackBusy ? `Rebuild ${stackBusy!.progress}%` : 'Rebuild cụm'}
+                          {isStackBusy
+                            ? stackBusy!.progress !== null
+                              ? `Rebuild ${stackBusy!.progress}%`
+                              : 'Đang build...'
+                            : 'Rebuild cụm'}
                         </span>
                       </button>
                     )}
@@ -747,23 +721,35 @@ export const DockerView: React.FC = () => {
                           disabled={isStackBusy}
                           onClick={() => doAction(block.anchor!.id, block.project, 'rebuild-stack')}
                           className="group absolute left-0 top-1/2 -translate-y-1/2 -translate-x-1 z-20 overflow-hidden inline-flex items-center justify-center h-8 px-2 rounded-xl bg-slate-950/95 hover:bg-indigo-600/90 border border-indigo-400/60 hover:border-indigo-300 disabled:opacity-80 disabled:cursor-wait text-indigo-300 hover:text-white text-xs font-semibold shadow-lg shadow-black/70 transition-all duration-200 cursor-pointer"
-                          title={`Rebuild cả cụm "${block.project}" (${block.items.length} services)`}
+                          title={
+                            isStackBusy && stackBusy?.message
+                              ? stackBusy.message
+                              : `Rebuild cả cụm "${block.project}" (${block.items.length} services)`
+                          }
                         >
-                          {isStackBusy && (
+                          {isStackBusy && stackBusy!.progress !== null && (
                             <span
                               className="absolute inset-y-0 left-0 bg-indigo-400/35 transition-all duration-150"
                               style={{ width: `${stackBusy!.progress}%` }}
                             />
                           )}
-                          <Hammer className={`w-3.5 h-3.5 shrink-0 relative z-10 ${isStackBusy ? 'animate-bounce' : ''}`} />
+                          {isStackBusy ? (
+                            <Loader2 className="w-3.5 h-3.5 shrink-0 relative z-10 animate-spin" />
+                          ) : (
+                            <Hammer className="w-3.5 h-3.5 shrink-0 relative z-10" />
+                          )}
                           <span
                             className={`relative z-10 whitespace-nowrap overflow-hidden transition-all duration-200 ${
                               isStackBusy
-                                ? 'max-w-[90px] opacity-100 ml-1.5'
+                                ? 'max-w-[110px] opacity-100 ml-1.5'
                                 : 'max-w-0 opacity-0 group-hover:max-w-[110px] group-hover:opacity-100 group-hover:ml-1.5'
                             }`}
                           >
-                            {isStackBusy ? `${stackBusy!.progress}%` : `Rebuild cụm`}
+                            {isStackBusy
+                              ? stackBusy!.progress !== null
+                                ? `${stackBusy!.progress}%`
+                                : 'Đang build...'
+                              : 'Rebuild cụm'}
                           </span>
                         </button>
                       )}

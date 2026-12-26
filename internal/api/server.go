@@ -1026,8 +1026,32 @@ func (s *Server) handleDockerContainerAction(w http.ResponseWriter, r *http.Requ
 		rebuildJobsMu.Unlock()
 
 		go func() {
-			var maxTotal int
-			var curStep int
+			type buildVertex struct {
+				stage string
+				step  int
+			}
+			vertexStage := make(map[string]buildVertex)
+			stageTotal := make(map[string]int)
+			stageDone := make(map[string]map[int]bool)
+
+			updateProgress := func() {
+				var completed, totalSteps int
+				for st, t := range stageTotal {
+					totalSteps += t
+					completed += len(stageDone[st])
+				}
+				if totalSteps > 0 {
+					pct := (completed * 100) / totalSteps
+					if pct >= 100 {
+						pct = 99
+					}
+					job.Step = completed
+					job.Total = totalSteps
+					job.Percent = pct
+					job.HasPct = true
+				}
+			}
+
 			out, err := s.dockerCli.RebuildContainerStream(req.ID, wholeStack, func(line string) {
 				trimmed := strings.TrimSpace(line)
 				if trimmed == "" {
@@ -1039,26 +1063,32 @@ func (s *Server) handleDockerContainerAction(w http.ResponseWriter, r *http.Requ
 				if len(job.Message) > 120 {
 					job.Message = job.Message[:120] + "…"
 				}
-				if m := buildStepRe.FindStringSubmatch(trimmed); len(m) == 3 {
-					step, e1 := strconv.Atoi(m[1])
-					total, e2 := strconv.Atoi(m[2])
-					if e1 == nil && e2 == nil && total > 0 && step >= 0 && step <= total {
-						if total > maxTotal {
-							maxTotal = total
-							curStep = step
-						} else if total == maxTotal && step > curStep {
-							curStep = step
+				if m := buildStepStartRe.FindStringSubmatch(trimmed); len(m) == 6 {
+					prefix, vid, stageRaw := m[1], m[2], m[3]
+					step, e1 := strconv.Atoi(m[4])
+					total, e2 := strconv.Atoi(m[5])
+					if e1 == nil && e2 == nil && total > 0 && step >= 1 && step <= total {
+						stageKey := strings.TrimSpace(prefix + " " + stageRaw)
+						if stageKey == "" {
+							stageKey = "default"
 						}
-						if maxTotal > 0 {
-							pct := (curStep * 100) / maxTotal
-							if pct >= 100 {
-								pct = 99
-							}
-							job.Step = curStep
-							job.Total = maxTotal
-							job.Percent = pct
-							job.HasPct = true
+						if total > stageTotal[stageKey] {
+							stageTotal[stageKey] = total
 						}
+						if stageDone[stageKey] == nil {
+							stageDone[stageKey] = make(map[int]bool)
+						}
+						vertexStage[prefix+"#"+vid] = buildVertex{stage: stageKey, step: step}
+						updateProgress()
+					}
+				} else if m := buildStepDoneRe.FindStringSubmatch(trimmed); len(m) == 3 {
+					vkey := m[1] + "#" + m[2]
+					if v, ok := vertexStage[vkey]; ok {
+						if stageDone[v.stage] == nil {
+							stageDone[v.stage] = make(map[int]bool)
+						}
+						stageDone[v.stage][v.step] = true
+						updateProgress()
 					}
 				}
 				job.UpdatedAt = time.Now().UnixMilli()
@@ -1114,9 +1144,10 @@ type rebuildJob struct {
 }
 
 var (
-	rebuildJobsMu sync.Mutex
-	rebuildJobs   map[string]*rebuildJob
-	buildStepRe   = regexp.MustCompile(`\[(?:[^\]]*?\s)?(\d+)/(\d+)\]`)
+	rebuildJobsMu    sync.Mutex
+	rebuildJobs      map[string]*rebuildJob
+	buildStepStartRe = regexp.MustCompile(`^(?:(\S+)\s+)?#(\d+)\s+\[(?:(.*?)\s+)?(\d+)/(\d+)\]`)
+	buildStepDoneRe  = regexp.MustCompile(`^(?:(\S+)\s+)?#(\d+)\s+(?:DONE|CACHED)(?:\s|$)`)
 )
 
 func (s *Server) handleDockerRebuildStatus(w http.ResponseWriter, r *http.Request) {
