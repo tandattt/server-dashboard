@@ -134,6 +134,7 @@ func muxConfig() *yamux.Config {
 	cfg.LogOutput = io.Discard
 	cfg.KeepAliveInterval = 15 * time.Second
 	cfg.ConnectionWriteTimeout = 15 * time.Second
+	cfg.MaxStreamWindowSize = 512 * 1024
 	return cfg
 }
 

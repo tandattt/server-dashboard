@@ -732,6 +732,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, canControl boo
 
 	ackCh := make(chan struct{}, 8)
 	inFlight := 0
+	clientSupportsAck := false
 	if len(initFrame) > 0 {
 		if writeWS(websocket.BinaryMessage, initFrame) == nil {
 			inFlight = 1
@@ -775,9 +776,9 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, canControl boo
 		}
 	}()
 
-	// Backpressure: allow at most 2 frames in-flight so slow/double-hop tunnels (e.g. Center -> Cloudflare)
-	// never accumulate seconds of bufferbloat. Stale frames are dropped in sub.frameCh while waiting for ACK.
-	const maxInFlight = 2
+	// Backpressure: allow up to 3 frames in-flight identically for both direct and Center connections
+	// so the pipe stays full (high FPS) without ever accumulating multi-second bufferbloat.
+	const maxInFlight = 3
 	fallback := time.NewTimer(time.Hour)
 	if !fallback.Stop() {
 		select {
@@ -796,11 +797,14 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, canControl boo
 		case <-done:
 			return
 		case <-ackCh:
+			clientSupportsAck = true
 			if inFlight > 0 {
 				inFlight--
 			}
 		case <-fallback.C:
-			inFlight = 0
+			if !clientSupportsAck {
+				inFlight = 0
+			}
 		case ev := <-sub.eventCh:
 			if err := writeWS(websocket.TextMessage, ev); err != nil {
 				return
@@ -810,14 +814,14 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, canControl boo
 				return
 			}
 			inFlight++
-			if inFlight >= maxInFlight {
+			if !clientSupportsAck && inFlight >= maxInFlight {
 				if !fallback.Stop() {
 					select {
 					case <-fallback.C:
 					default:
 					}
 				}
-				fallback.Reset(1500 * time.Millisecond)
+				fallback.Reset(2500 * time.Millisecond)
 			}
 		}
 	}
